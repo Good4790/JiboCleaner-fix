@@ -528,7 +528,7 @@ struct ContentView: View {
         let time = secs < 60 ? "\(secs) 秒" : "\(secs / 60) 分 \(secs % 60) 秒"
         var line = "\(r.modeTitle)扫描 · \(time) · 遍历 \(r.dirs) 个目录"
         if r.skippedDirs > 0 { line += " · 跳过 \(r.skippedDirs) 个未变目录" }
-        if r.lockedCount > 0 { line += " · 微信锁定 \(r.lockedCount) 项" }
+        if r.lockedCount > 0 { line += " · 微信/豆包锁定 \(r.lockedCount) 项" }
         let residue = r.items(for: .zombie).count + r.items(for: .pluginResidue).count
         if r.tweakDirs > 0 {
             line += " · 插件目录 \(r.tweakDirs) 处，残留 \(residue) 项"
@@ -1629,6 +1629,29 @@ struct WhitelistView: View {
                                 .stroke(Theme.accent.opacity(0.3), lineWidth: 1))
                     .padding(.horizontal, 16)
 
+                    // 豆包和微信同级：写死在代码里，面板里看得见但删不掉
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.top, 3)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("豆包已永久锁定")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
+                            Text("com.larus.nova 及其容器、缓存、AppGroup 一律不扫、不显示、不可删，同样不受这里增删影响。")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Theme.sub)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Theme.accent.opacity(0.3), lineWidth: 1))
+                    .padding(.horizontal, 16)
+
                     HStack(spacing: 8) {
                         TextField("输入要保护的绝对路径，如 /var/mobile/Media/DCIM", text: $input)
                             .font(.system(size: 13))
@@ -2354,7 +2377,7 @@ struct AppBucketView: View {
                         ForEach(items) { item in
                             ItemRow(item: item,
                                     selected: vm.isSelected(item),
-                                    locked: ScanEngine.isDeletionProtected(item),
+                                    locked: vm.isLocked(item),
                                     toggle: { vm.toggle(item) },
                                     reveal: { vm.reveal(item) },
                                     filza: {

@@ -9,7 +9,11 @@ final class ScanViewModel: ObservableObject {
     @Published var scanning = false
     @Published var paused = false
     @Published var progress = ScanProgress()
-    @Published var result: ScanResult?
+    @Published var result: ScanResult? {
+        didSet { lockMemo.removeAll(keepingCapacity: true) }
+    }
+    /// 行渲染要按「能不能删」上锁图标：几千行每帧都重算一次字符串匹配会很卡，这里按路径缓存
+    private var lockMemo: [String: Bool] = [:]
     @Published var errorText: String?
     @Published var lastFreed: Int64 = 0
     @Published var toast: String?
@@ -317,17 +321,38 @@ final class ScanViewModel: ObservableObject {
     }
 
     // MARK: 勾选
+    /// 智能勾选：按 ItemKind.defaultSelected 的清单勾，锁住的（微信 / 豆包 / 系统区 / 越狱根）不勾。
+    /// 0 字节的空文件也勾——它本身就是「无用文件」，删了不会释放空间但也没坏处。
     func selectDefaults() {
-        guard let r = result else { return }
-        selectedPaths = Set(
-            r.items
-                // 0 字节的空文件勾了也腾不出空间，只会让「已选 N 项 · 0 B」看起来像 bug
-                .filter { $0.kind.defaultSelected && $0.size > 0 && ScanEngine.isDeletable($0) }
-                .map { $0.path }
-        )
+        guard let r = result else {
+            toast = "先扫一遍再智能勾选"
+            clearToastLater()
+            return
+        }
+        let picked = r.items.filter { it in
+            guard it.kind.defaultSelected else { return false }
+            if it.size <= 0 && it.kind != .empty { return false }
+            return ScanEngine.isDeletable(it)
+        }
+        selectedPaths = Set(picked.map { $0.path })
+        let bytes = picked.reduce(Int64(0)) { $0 + $1.size }
+        if picked.isEmpty {
+            toast = "没有可自动勾选的无用文件（锁定项已跳过）"
+        } else {
+            toast = "已勾选 \(picked.count) 项 · 预计释放 \(ByteFmt.string(bytes))"
+        }
+        clearToastLater()
     }
 
     func isSelected(_ item: ScanItem) -> Bool { selectedPaths.contains(item.path) }
+
+    /// 带缓存的可删性判断（微信 / 豆包 / 系统区 / 越狱根都会判 false）
+    func isLocked(_ item: ScanItem) -> Bool {
+        if let v = lockMemo[item.path] { return v }
+        let v = ScanEngine.isDeletionProtected(item)
+        lockMemo[item.path] = v
+        return v
+    }
 
     func toggle(_ item: ScanItem) {
         guard ScanEngine.isDeletable(item) else {

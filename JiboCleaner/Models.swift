@@ -65,16 +65,17 @@ enum ItemKind: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
-    /// 只有能重建、且删了不影响排障的类别默认勾选。ipa / deb / 缓存 / 重复文件默认不勾。
+    /// 「智能勾选」按这份清单来：残留插件配置、插件残留文件、App 卸载残留、dpkg 缓存、
+    /// App 缓存、系统缓存、日志/崩溃、临时文件、垃圾文件、空文件。
+    /// 只列不选的：ipa、deb（成品安装包）、孤儿容器（误判代价太大）、
+    /// 重复文件（要人挑哪一份留）、大文件（是资料）、相册相似图（是照片）。
     var defaultSelected: Bool {
         switch self {
-        case .temp, .junk, .empty, .zombie, .apt: return true
-        // 孤儿容器一旦误判，删的就是某个 App 的全部数据（甚至 App 本身打不开），一律默认不勾
-        case .orphan: return false
-        case .ipa, .deb, .appCache, .sysCache, .log, .dup, .bigFile: return false
-        case .appResidue, .similarPhoto: return false
-        // 插件残留靠名称推断，可能误判（有的插件 dylib 与 bundle 不同名），一律不默认勾选
-        case .pluginResidue: return false
+        case .zombie, .pluginResidue, .appResidue, .apt,
+             .appCache, .sysCache, .log, .temp, .junk, .empty:
+            return true
+        case .ipa, .deb, .orphan, .dup, .bigFile, .similarPhoto:
+            return false
         }
     }
 
@@ -828,10 +829,10 @@ struct ScanResult {
                      tweakDirs: Int = 0,
                      skippedDirs: Int = 0) -> ScanResult {
         var r = ScanResult()
-        // 微信永久锁死：在这里统一剔除，新扫描、缓存回填、都走同一条路
+        // 微信 + 豆包永久锁死：在这里统一剔除，新扫描、缓存回填都走同一条路
         var locked = 0
         let cleaned = raw.filter { it in
-            if ScanEngine.isWeChat(it) { locked += 1; return false }
+            if ScanEngine.isHardLocked(it) { locked += 1; return false }
             return true
         }
         let items = cleaned.sorted { $0.size > $1.size }
@@ -1240,6 +1241,13 @@ struct ReleaseNote: Identifiable {
 enum Changelog {
     /// 顺序必须从新到旧，弹窗按这个顺序取到上次读过的版本为止
     static let all: [ReleaseNote] = [
+        ReleaseNote(version: "1.6.3", title: "重复文件能滑了、智能勾选真勾了", items: [
+            "重复文件这类上千项的分类页现在能正常滑动：行列表不再套在另一层懒容器里，一层 LazyVStack 铺到底",
+            "智能勾选按你要的清单勾：残留插件配置、插件残留文件、App 卸载残留、dpkg 缓存、App 缓存、系统缓存、日志/崩溃、临时文件、垃圾文件、空文件",
+            "锁住的（微信、豆包、系统区、越狱根、注入框架）一律不勾；勾完会提示「已勾选几项、预计释放多少」",
+            "豆包写死进禁止名单，排在微信下面：com.larus.nova 的 App、容器、缓存、AppGroup 不扫不显示不可删",
+            "行渲染的「能不能删」判断改成按路径缓存一次，几千行不再每帧重算"
+        ]),
         ReleaseNote(version: "1.6.2", title: "切档不卡了，扫描根能点开看", items: [
             "极速 / 全盘切换不再卡：两档扫描配置只算一次并缓存，点按即时反馈，首页动画降到 24 帧",
             "运行环境的「极速扫描范围」「全盘扫描范围」改成可点，二级页逐条列出每个根、存不存在、扫不扫",

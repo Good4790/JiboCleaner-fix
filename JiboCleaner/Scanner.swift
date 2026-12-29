@@ -282,6 +282,8 @@ final class ScanEngine: @unchecked Sendable {
         guard ftype == .typeDirectory || ftype == .typeRegular else { return }
 
         if ftype == .typeDirectory {
+            // 微信 / 豆包写死锁定：整个容器树直接不进，省得把几千个文件读一遍再丢掉
+            if isHardLockedTree(path) { return }
             let dirMtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
             // 增量扫描：整棵子树上次零命中且 mtime 没动，直接不进（子项增删必改父目录 mtime）
             if incrementalOn, let old = skipRoots[path], abs(old - dirMtime) < 0.001 {
@@ -433,6 +435,13 @@ final class ScanEngine: @unchecked Sendable {
     }
 
     /// 推出这条清理项属于哪个 App（bundle id）；判断不出来就返回空
+    /// 目录是否属于写死锁定的 App（微信 / 豆包）：容器按 UUID 反查，其余按路径关键字兜底
+    private func isHardLockedTree(_ path: String) -> Bool {
+        let owner = ownerOf(path)
+        if !owner.isEmpty, ScanEngine.isHardLocked(path: path, owner: owner) { return true }
+        return ScanEngine.isHardLocked(path: path, owner: "")
+    }
+
     private func ownerOf(_ path: String) -> String {
         let low = path.lowercased()
         // 1) 容器路径：按 UUID 反查
@@ -1309,13 +1318,44 @@ final class ScanEngine: @unchecked Sendable {
         return isWeChat(path: item.path, owner: owner)
     }
 
+    // MARK: - 豆包永久锁定（和微信同级，排在微信下面）
+    /// 豆包（Doubao）本体、容器、缓存、AppGroup 一律不扫、不显示、不可删。
+    /// 用户明确要求写死，不走白名单文件，也不受面板增删影响。
+    static let doubaoOwners: [String] = [
+        "com.larus.nova",           // 豆包 iOS 主包
+        "com.larus.nova.hd",        // iPad 版
+        "com.bytedance.doubao",     // 历史包名
+        "com.larus.doubao"
+    ]
+
+    static func isDoubao(path: String, owner: String) -> Bool {
+        let o = owner.lowercased().trimmingCharacters(in: .whitespaces)
+        if !o.isEmpty, doubaoOwners.contains(where: { o == $0 || o.hasPrefix($0 + ".") }) { return true }
+        let p = path.lowercased()
+        if doubaoOwners.contains(where: { p.contains("/" + $0) }) { return true }
+        if p.contains("com.larus.nova") { return true }
+        if p.hasSuffix("/doubao.app") || p.contains("/doubao.app/") { return true }
+        if p.hasSuffix("/豆包.app") || p.contains("/豆包.app/") { return true }
+        return false
+    }
+
+    /// 微信 + 豆包：两条写死的硬锁，任何类型、任何路径都先过这一关
+    static func isHardLocked(path: String, owner: String) -> Bool {
+        isWeChat(path: path, owner: owner) || isDoubao(path: path, owner: owner)
+    }
+
+    static func isHardLocked(_ item: ScanItem) -> Bool {
+        let owner = item.owner.isEmpty ? item.displayName : item.owner
+        return isHardLocked(path: item.path, owner: owner)
+    }
+
     static func isDeletable(_ path: String, kind: ItemKind) -> Bool {
         let p = virtualJB(canonical(path)).lowercased()
         if p.isEmpty || p == "/" { return false }
         if p.contains("/../") || p.hasSuffix("/..") { return false }
         if p.contains("/./") || p.hasSuffix("/.") { return false }
-        // 微信锁死：不管什么类型，路径命中就一律不可删
-        if isWeChat(path: path, owner: "") { return false }
+        // 微信 / 豆包锁死：不管什么类型，路径命中就一律不可删
+        if isHardLocked(path: path, owner: "") { return false }
 
         // 系统区 / 越狱根 / 注入框架：默认一律不可删，只有两个明确功能放行
         if isCoreProtected(p) {

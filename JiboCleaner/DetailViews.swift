@@ -80,17 +80,41 @@ struct ItemListView: View {
     }
 
     var body: some View {
-        ZStack {
+        // 只算一次：重复文件动辄上千项，每次 body 里重排三遍会很卡
+        let list = filtered
+        return ZStack {
             Theme.background.ignoresSafeArea()
 
             ScrollView {
-                LazyVStack(spacing: 12) {
+                // 一层 LazyVStack 铺到底。以前行列表是「外层懒容器里再套一个 LazyVStack」，
+                // 嵌套懒容器算不出总高度，几千行时页面就彻底滑不动（只能看到第一屏）。
+                LazyVStack(spacing: 8) {
                     searchField
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+
                     headerCard
-                    rowsCard
+                        .padding(.horizontal, 16)
+
+                    ForEach(list) { item in
+                        ItemRow(item: item,
+                                selected: vm.isSelected(item),
+                                locked: vm.isLocked(item),
+                                toggle: { vm.toggle(item) },
+                                reveal: { vm.reveal(item) },
+                                filza: { openInFilza(item) })
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+                        .padding(.horizontal, 16)
+                    }
+
+                    if list.isEmpty {
+                        Text(items.isEmpty ? "这一档没有扫到内容" : "没有匹配「\(query)」的条目")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Theme.sub)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 26)
+                    }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
                 .padding(.bottom, 30)
             }
         }
@@ -155,23 +179,6 @@ struct ItemListView: View {
         }
     }
 
-    private var rowsCard: some View {
-        LazyVStack(spacing: 0) {
-            ForEach(filtered) { item in
-                ItemRow(item: item,
-                        selected: vm.isSelected(item),
-                        locked: ScanEngine.isDeletionProtected(item),
-                        toggle: { vm.toggle(item) },
-                        reveal: { vm.reveal(item) },
-                        filza: { openInFilza(item) })
-                if item.id != filtered.last?.id {
-                    Divider().background(Theme.line).padding(.leading, 40)
-                }
-            }
-        }
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Theme.card))
-    }
-
     private var menuButton: some View {
         Menu {
             Button { sortBySize.toggle() } label: {
@@ -200,11 +207,14 @@ struct ItemRow: View {
     let reveal: () -> Void
     var filza: () -> Void = {}
 
-    private var dateStr: String {
+    /// 每行都 new 一个 DateFormatter 在几千行的列表里非常贵，这里共用一个
+    private static let dayFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "MM-dd"
-        return f.string(from: item.mtime)
-    }
+        return f
+    }()
+
+    private var dateStr: String { Self.dayFormatter.string(from: item.mtime) }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -343,7 +353,7 @@ struct GroupView: View {
                         ForEach(liveGroup.olderItems) { item in
                             ItemRow(item: item,
                                     selected: vm.isSelected(item),
-                                    locked: ScanEngine.isDeletionProtected(item),
+                                    locked: vm.isLocked(item),
                                     toggle: { vm.toggle(item) },
                                     reveal: { vm.reveal(item) },
                                     filza: { openInFilza(item) })

@@ -441,6 +441,81 @@ struct ItemListView: View {
     }
 }
 
+// MARK: - 单行（二级页里其余列表仍用这个 SwiftUI 行）
+struct ItemRow: View {
+    let item: ScanItem
+    let selected: Bool
+    let locked: Bool
+    let toggle: () -> Void
+    let reveal: () -> Void
+    var filza: () -> Void = {}
+
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd"
+        return f
+    }()
+
+    private var dateStr: String { Self.dayFormatter.string(from: item.mtime) }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: toggle) {
+                Image(systemName: locked ? "lock.fill" : (selected ? "checkmark.circle.fill" : "circle"))
+                    .font(.system(size: 18))
+                    .foregroundStyle(locked ? Theme.sub.opacity(0.45) : (selected ? Theme.accent : Theme.sub.opacity(0.6)))
+            }
+            .buttonStyle(.plain)
+            .disabled(locked)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.displayName)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(locked ? Theme.sub : .white)
+                    .lineLimit(1)
+                if !item.subtitle.isEmpty {
+                    Text(item.subtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(locked ? Theme.sub.opacity(0.7) : Color(hex: item.kind.tint))
+                        .lineLimit(1)
+                }
+                Text(item.path)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(Theme.sub.opacity(0.75))
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 6)
+
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(ByteFmt.string(item.size))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white)
+                Text(dateStr)
+                    .font(.system(size: 9))
+                    .foregroundStyle(Theme.sub.opacity(0.7))
+            }
+
+            Button(action: reveal) {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.sub.opacity(0.7))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.vertical, 11)
+        .padding(.horizontal, 14)
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45, maximumDistance: 14)
+                .onEnded { _ in
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    filza()
+                }
+        )
+    }
+}
+
 // MARK: - 同包多版本
 struct GroupView: View {
     let group: ItemGroup

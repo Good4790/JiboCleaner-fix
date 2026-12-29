@@ -1094,6 +1094,34 @@ final class CleanHistory {
 //   2. reload 读失败直接把内存置空，接下来任何一次 add/remove 的 persist 都会把磁盘上的
 //      真名单覆盖成空数组，等于自己把数据抹了。
 // 现在：主位置 + App 容器双写、双读合并，写完立刻回读校验，失败把原因带回界面。
+// 每条带一个可选标注（label）：从快捷选项加入的自动沿用选项名，手动输入的可以右滑自己改。
+
+/// 一条受保护路径 + 它的标注
+struct WhitelistEntry: Identifiable, Hashable, Codable {
+    var path: String
+    var label: String
+    var id: String { path }
+
+    init(path: String, label: String = "") {
+        self.path = path
+        self.label = label
+    }
+
+    enum CodingKeys: String, CodingKey { case path, label }
+
+    /// 兼容老格式：老文件是纯字符串数组（[String]），单个字符串也要能读出来
+    init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let s = try? single.decode(String.self) {
+            self.path = s
+            self.label = ""
+            return
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.path = try c.decode(String.self, forKey: .path)
+        self.label = (try? c.decodeIfPresent(String.self, forKey: .label)) ?? ""
+    }
+}
 
 final class WhitelistStore {
     static let shared = WhitelistStore()
@@ -1111,7 +1139,8 @@ final class WhitelistStore {
     }
     private let backupMark = ".whitelist-mirror-v1"
 
-    private(set) var paths: [String] = []
+    private(set) var entries: [WhitelistEntry] = []
+    var paths: [String] { entries.map { $0.path } }
     /// 最近一次写入失败的原因，界面上要显示，不再静默吞掉
     private(set) var lastError: String = ""
     /// 最近一次写入是否真正落盘并回读一致
@@ -1122,17 +1151,32 @@ final class WhitelistStore {
     func reload() {
         let a = read(primaryURL)
         let b = read(backupURL)
-        // 两边合并去重，任何一边读失败都不会把另一边的好数据清掉
-        var merged: [String] = []
-        for p in a + b where !p.isEmpty && !merged.contains(p) { merged.append(p) }
-        paths = merged.sorted()
+        // 两边合并去重，任何一边读失败都不会把另一边的好数据清掉；标注取先读到的非空值
+        var merged: [WhitelistEntry] = []
+        for e in a + b where !e.path.isEmpty {
+            if let i = merged.firstIndex(where: { $0.path == e.path }) {
+                if merged[i].label.isEmpty, !e.label.isEmpty { merged[i].label = e.label }
+            } else {
+                merged.append(e)
+            }
+        }
+        entries = merged.sorted { $0.path < $1.path }
     }
 
-    private func read(_ url: URL) -> [String] {
+    func label(of path: String) -> String {
+        entries.first(where: { $0.path == path })?.label ?? ""
+    }
+
+    private func read(_ url: URL) -> [WhitelistEntry] {
         guard let d = try? Data(contentsOf: url) else { return [] }
-        if let list = try? JSONDecoder().decode([String].self, from: d) { return list }
-        // 兼容被写成单个字符串 / 逗号分隔的老文件
-        if let one = try? JSONDecoder().decode(String.self, from: d) { return [one] }
+        if let list = try? JSONDecoder().decode([WhitelistEntry].self, from: d) { return list }
+        // 兼容被写成逗号分隔 / 单个字符串的老文件
+        if let list = try? JSONDecoder().decode([String].self, from: d) {
+            return list.map { WhitelistEntry(path: $0) }
+        }
+        if let one = try? JSONDecoder().decode(String.self, from: d) {
+            return [WhitelistEntry(path: one)]
+        }
         return []
     }
 
@@ -1141,7 +1185,7 @@ final class WhitelistStore {
         lastError = ""
         let data: Data
         do {
-            data = try JSONEncoder().encode(paths)
+            data = try JSONEncoder().encode(entries)
         } catch {
             lastError = "名单编码失败：\(error.localizedDescription)"
             lastSaveOK = false
@@ -1164,7 +1208,7 @@ final class WhitelistStore {
             }
             // 回读校验：写下去的东西必须能原样读回来
             let back = read(url)
-            if back.count == paths.count {
+            if back.count == entries.count {
                 wrote = true
             } else {
                 errors.append("\(url.path)：回读条数不一致")
@@ -1187,12 +1231,12 @@ final class WhitelistStore {
 
     /// 目录前缀命即算：protect 一个目录，整棵子树都不再扫描
     func contains(_ path: String) -> Bool {
-        guard !paths.isEmpty else { return false }
+        guard !entries.isEmpty else { return false }
         let p = ScanEngine.canonical(path).lowercased()
         let pReal = ScanEngine.realJB(p).lowercased()
-        for w in paths {
+        for e in entries {
             // 名单里的 /var/jb/... 与真实 .jbroot 路径互为等价，两边都试
-            var keys = [ScanEngine.canonical(w).lowercased()]
+            var keys = [ScanEngine.canonical(e.path).lowercased()]
             keys.append(ScanEngine.realJB(keys[0]).lowercased())
             keys.append(ScanEngine.virtualJB(keys[1]).lowercased())
             for k in keys where !k.isEmpty {
@@ -1203,9 +1247,9 @@ final class WhitelistStore {
         return false
     }
 
-    /// 返回是否真正保存成功；失败原因见 lastError
+    /// 返回是否真正保存成功；失败原因见 lastError。带 label 时同时更新标注。
     @discardableResult
-    func add(_ raw: String) -> Bool {
+    func add(_ raw: String, label: String = "") -> Bool {
         var k = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty else { lastError = "路径为空"; lastSaveOK = false; return false }
         if !k.hasPrefix("/") { k = "/" + k }
@@ -1213,18 +1257,36 @@ final class WhitelistStore {
         // 手输的 /var/jb/... 落回真实越狱根，否则隐根机器上永远匹配不上
         k = ScanEngine.realJB(k)
         guard k.hasPrefix("/"), k != "/" else { lastError = "不能保护整个根目录"; lastSaveOK = false; return false }
-        if paths.contains(where: { $0.lowercased() == k.lowercased() }) {
+        let clean = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let i = entries.firstIndex(where: { $0.path.lowercased() == k.lowercased() }) {
+            if !clean.isEmpty, entries[i].label != clean {
+                entries[i].label = clean
+                return persist()
+            }
             lastError = "已在名单里"
             lastSaveOK = true
             return true
         }
-        paths.append(k)
-        paths.sort()
+        entries.append(WhitelistEntry(path: k, label: clean))
+        entries.sort { $0.path < $1.path }
+        return persist()
+    }
+
+    /// 改标注：空串等于清掉标注
+    @discardableResult
+    func setLabel(_ path: String, _ label: String) -> Bool {
+        let clean = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let i = entries.firstIndex(where: { $0.path == path }) else {
+            lastError = "这条路径不在名单里"
+            lastSaveOK = false
+            return false
+        }
+        entries[i].label = clean
         return persist()
     }
 
     func remove(_ path: String) {
-        paths.removeAll { $0 == path }
+        entries.removeAll { $0.path == path }
         persist()
     }
 }
@@ -1241,6 +1303,12 @@ struct ReleaseNote: Identifiable {
 enum Changelog {
     /// 顺序必须从新到旧，弹窗按这个顺序取到上次读过的版本为止
     static let all: [ReleaseNote] = [
+        ReleaseNote(version: "1.6.5", title: "保护名单能加标注了", items: [
+            "手动加的路径：在那一行上向右滑，「改标注」按钮从这一行左边露出来，点开就能写标注",
+            "标注显示在这条路径的左上角，左边缘和路径开头的斜杠对齐",
+            "「加入」下面的常用路径胶囊点一下，路径直接进下面的名单，标注自动沿用胶囊名称（相册 DCIM、临时目录…）",
+            "名单改成路径 + 标注一起存，老的纯路径名单能直接读，不会丢"
+        ]),
         ReleaseNote(version: "1.6.4", title: "豆包按真机包名锁上", items: [
             "豆包包名改成真机实测的 com.bot.doubao（主），com.larus.nova 等旧写法留作兜底",
             "再加一层兜底：bundle id 或路径里带 doubao 的一律按豆包锁定，企业签名 / 改包名也跑不掉",

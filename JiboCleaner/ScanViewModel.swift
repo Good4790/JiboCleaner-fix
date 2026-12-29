@@ -50,7 +50,7 @@ final class ScanViewModel: ObservableObject {
     /// 清理历史（趋势图）
     @Published private(set) var history: [CleanRecord] = []
     /// 白名单镜像
-    @Published private(set) var whitelist: [String] = []
+    @Published private(set) var whitelistEntries: [WhitelistEntry] = []
     /// 白名单最近一次保存失败的原因（界面直接显示，不再静默吞掉）
     @Published var whitelistError: String?
     @Published var showHistory = false
@@ -99,7 +99,7 @@ final class ScanViewModel: ObservableObject {
     init() {
         TrashStore.shared.purgeOld(days: 7)
         history = CleanHistory.shared.records
-        whitelist = WhitelistStore.shared.paths
+        whitelistEntries = WhitelistStore.shared.entries
         trashEntries = TrashStore.shared.entries
         trashBytes = TrashStore.shared.totalBytes
         // 24 小时内的上次结果直接展示，省掉一次全盘等待
@@ -712,17 +712,17 @@ final class ScanViewModel: ObservableObject {
 
     func reloadWhitelist() {
         WhitelistStore.shared.reload()
-        whitelist = WhitelistStore.shared.paths
+        whitelistEntries = WhitelistStore.shared.entries
         whitelistError = WhitelistStore.shared.lastSaveOK ? nil : WhitelistStore.shared.lastError
     }
 
-    func addWhitelist(_ path: String) {
+    func addWhitelist(_ path: String, label: String = "") {
         var k = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty else { toast = "路径为空"; clearToastLater(); return }
         if !k.hasPrefix("/") { k = "/" + k }
         // 隐根机器上 /var/jb 不存在，手输的写法要落回真实越狱根
         let saved = ScanEngine.realJB(ScanEngine.canonical(k))
-        let ok = WhitelistStore.shared.add(k)
+        let ok = WhitelistStore.shared.add(k, label: label)
         reloadWhitelist()
         if !ok {
             // 写不进去必须让用户看见，不能再静默吞掉
@@ -732,6 +732,14 @@ final class ScanViewModel: ObservableObject {
         } else {
             toast = "已加入保护：\(saved)"
         }
+        clearToastLater()
+    }
+
+    /// 改一条路径的标注（右滑出来的按钮用）
+    func setWhitelistLabel(path: String, label: String) {
+        let ok = WhitelistStore.shared.setLabel(path, label)
+        reloadWhitelist()
+        toast = ok ? (label.isEmpty ? "标注已清空" : "标注已保存：" + label) : "标注保存失败"
         clearToastLater()
     }
 

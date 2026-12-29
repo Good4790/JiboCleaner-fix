@@ -1601,6 +1601,8 @@ struct WhitelistView: View {
     @ObservedObject var vm: ScanViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var input: String = ""
+    /// 正在改标注的那条（nil 表示不弹）
+    @State private var editing: WhitelistEntry?
 
     var body: some View {
         NavigationView {
@@ -1681,7 +1683,7 @@ struct WhitelistView: View {
                         HStack(spacing: 8) {
                             ForEach(Self.quickPaths.indices, id: \.self) { i in
                                 Button {
-                                    vm.addWhitelist(Self.quickPaths[i].1)
+                                    vm.addWhitelist(Self.quickPaths[i].1, label: Self.quickPaths[i].0)
                                 } label: {
                                     Text(Self.quickPaths[i].0)
                                         .font(.system(size: 11, weight: .medium))
@@ -1708,7 +1710,7 @@ struct WhitelistView: View {
                             .padding(.horizontal, 20)
                     }
 
-                    if vm.whitelist.isEmpty {
+                    if vm.whitelistEntries.isEmpty {
                         Spacer()
                         Text("还没有受保护的路径")
                             .font(.system(size: 13))
@@ -1717,30 +1719,45 @@ struct WhitelistView: View {
                     } else {
                         ScrollView {
                             VStack(spacing: 8) {
-                                ForEach(vm.whitelist, id: \.self) { p in
-                                    HStack(spacing: 10) {
-                                        Image(systemName: "shield.fill")
-                                            .font(.system(size: 12))
-                                            .foregroundStyle(Theme.accent)
-                                        Text(p)
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(.white.opacity(0.85))
-                                            .lineLimit(2)
-                                        Spacer()
-                                        Button {
-                                            vm.removeWhitelist(p)
-                                        } label: {
-                                            Image(systemName: "xmark.circle.fill")
-                                                .font(.system(size: 15))
-                                                .foregroundStyle(Theme.sub)
+                                ForEach(vm.whitelistEntries) { e in
+                                    // 右滑露出「改标注」，按钮出现在这一行左边
+                                    SwipeRevealRow(title: "改标注",
+                                                   symbol: "pencil",
+                                                   action: { editing = e }) {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: "shield.fill")
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(Theme.accent)
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                if !e.label.isEmpty {
+                                                    // 标注顶在这条路径的左上角，左边缘和路径开头的斜杠同一条竖线
+                                                    Text(e.label)
+                                                        .font(.system(size: 10, weight: .semibold))
+                                                        .foregroundStyle(Theme.accent)
+                                                        .lineLimit(1)
+                                                }
+                                                Text(e.path)
+                                                    .font(.system(size: 11, design: .monospaced))
+                                                    .foregroundStyle(.white.opacity(e.label.isEmpty ? 0.85 : 0.62))
+                                                    .lineLimit(2)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                            }
+                                            Spacer(minLength: 6)
+                                            Button {
+                                                vm.removeWhitelist(e.path)
+                                            } label: {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .font(.system(size: 15))
+                                                    .foregroundStyle(Theme.sub)
+                                            }
+                                            .buttonStyle(.plain)
                                         }
+                                        .padding(11)
                                     }
-                                    .padding(11)
-                                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                    .fill(Theme.card))
                                 }
                             }
                             .padding(.horizontal, 16)
+                            .padding(.vertical, 2)
                         }
                     }
                 }
@@ -1752,6 +1769,11 @@ struct WhitelistView: View {
         }
         .navigationViewStyle(.stack)
         .onAppear { vm.reloadWhitelist() }
+        .sheet(item: $editing) { e in
+            LabelEditorSheet(entry: e) { text in
+                vm.setWhitelistLabel(path: e.path, label: text)
+            }
+        }
     }
 
     /// 一键加入的常用保护目录（隐根机器会自动落回真实越狱根）
@@ -1767,6 +1789,138 @@ struct WhitelistView: View {
             list.append(("越狱根", jb))
         }
         return list
+    }
+}
+
+// MARK: - 右滑露出左侧按钮的行容器
+//
+// SwiftUI 的 .swipeActions 只在 List 里生效，这里用的是自定义 ScrollView 卡片行，
+// 所以自己接一个横向拖动手势：右滑把内容整体向右移，按钮就露在这一行左边。
+struct SwipeRevealRow<Content: View>: View {
+    let title: String
+    let symbol: String
+    let action: () -> Void
+    let content: Content
+
+    @State private var offset: CGFloat = 0
+    @State private var startOffset: CGFloat = 0
+    @State private var dragging = false
+    private let revealWidth: CGFloat = 78
+
+    init(title: String, symbol: String, action: @escaping () -> Void,
+         @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.symbol = symbol
+        self.action = action
+        self.content = content()
+    }
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            Button {
+                withAnimation(.easeOut(duration: 0.18)) { offset = 0 }
+                action()
+            } label: {
+                VStack(spacing: 3) {
+                    Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+                    Text(title).font(.system(size: 10, weight: .medium))
+                }
+                .foregroundStyle(Theme.accent)
+                .frame(width: revealWidth)
+                .frame(maxHeight: .infinity)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Theme.accent.opacity(0.15)))
+            }
+            .buttonStyle(.plain)
+            .opacity(offset > 6 ? 1 : 0)
+            .allowsHitTesting(offset > 6)
+
+            content
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+                .offset(x: offset)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 12)
+                        .onChanged { v in
+                            // 只认横向滑动，纵向交给外层 ScrollView，避免整页滑不动
+                            guard abs(v.translation.width) > abs(v.translation.height) else { return }
+                            if !dragging { dragging = true; startOffset = offset }
+                            offset = min(revealWidth, max(0, startOffset + v.translation.width))
+                        }
+                        .onEnded { v in
+                            guard dragging else { return }
+                            dragging = false
+                            let shouldOpen = v.predictedEndTranslation.width > revealWidth * 0.45
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                offset = shouldOpen ? revealWidth : 0
+                            }
+                        }
+                )
+        }
+    }
+}
+
+// MARK: - 标注编辑面板
+struct LabelEditorSheet: View {
+    let entry: WhitelistEntry
+    let onSave: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String = ""
+
+    var body: some View {
+        ZStack {
+            Theme.background.ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 14) {
+                Text("给这条路径加个标注")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                Text(entry.path)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Theme.sub)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                TextField("例如：相册、微信聊天记录", text: $text)
+                    .font(.system(size: 13))
+                    .textInputAutocapitalization(.never)
+                    .disableAutocorrection(true)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Theme.card))
+                    .foregroundStyle(.white)
+                HStack(spacing: 10) {
+                    Button {
+                        text = ""
+                        onSave("")
+                        dismiss()
+                    } label: {
+                        Text("清除标注")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Theme.sub)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                            .stroke(Theme.sub.opacity(0.4), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    Button {
+                        onSave(text)
+                        dismiss()
+                    } label: {
+                        Text("保存")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.01, green: 0.06, blue: 0.08))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                            .fill(Theme.hGradient))
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+        }
+        .onAppear { text = entry.label }
     }
 }
 

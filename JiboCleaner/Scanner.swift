@@ -1316,6 +1316,33 @@ final class ScanEngine: @unchecked Sendable {
         "/var/cache/apt", "/var/lib/apt", "/etc/apt",
         "/usr/libexec/cydia", "/usr/share"
     ]
+    /// Dopamine / RootHide（v3.0.13 源码里导出的硬依赖）：引导链、隐藏根、注入框架、
+    /// dpkg/apt 库、守护进程配置，删任何一项越狱都会起不来或 Sileo 打不开。
+    private static let dopamineMarkers: [String] = [
+        "/basebin",                 // 引导器本体：jbctl / systemhook / launchdhook / .fakelib / LaunchDaemons
+        "/.jbroot-",                // RootHide 隐藏根（每轮越狱重新随机，只能按前缀认）
+        "jbroot-",
+        "/procursus",               // 无根方案的系统层
+        "/var/jb",                  // 常规入口软链
+        "systemhook.dylib",
+        "launchdhook.dylib",
+        "dyldhook",
+        "libjailbreak.dylib",
+        "/usr/bin/jbctl",
+        "/usr/bin/opainject",
+        "/usr/libexec/xpcproxy",
+        "/library/launchdaemons",
+        "/var/lib/cydia",
+        "/var/lib/dpkg",
+        "/var/cache/apt",
+        "/var/lib/apt",
+        "launch_log.txt",
+        "/.installed_dopamine",
+        "/var/suid_profile",
+        "dopamine_tmp",
+        ".safe_mode",
+        "zp.unject"
+    ]
     private static let coreLibs: [String] = [
         "libsubstrate", "substrate", "libellekit", "ellekit", "substitute",
         "libhooker", "hooker", "rocketbootstrap", "preferenceloader",
@@ -1341,6 +1368,9 @@ final class ScanEngine: @unchecked Sendable {
 
         // 4) 注入框架 / 引导器核心库
         if Self.coreLibs.contains(where: { low.contains($0) }) { return true }
+
+        // 4b) Dopamine / RootHide 引导链与隐藏根
+        if Self.dopamineMarkers.contains(where: { low.contains($0) }) { return true }
 
         // 5) 本 App 自身与配置
         if low.contains("com.zaka.jibocleaner") || low.contains("/jibocleaner.app") { return true }
@@ -1453,6 +1483,13 @@ final class ScanEngine: @unchecked Sendable {
             default:
                 return false
             }
+        }
+
+        // 日志 / 临时 / 垃圾 / 空文件：只要在用户可写区内就允许删。
+        // 上面已经过掉系统区与越狱根，这里的可写区判定本身又会再排一次核心保护，
+        // 所以 AppGroup、容器内、/var/tmp 下的 .log、.tmp 不再被误锁。
+        if kind == .log || kind == .temp || kind == .junk || kind == .empty {
+            if isUserWritable(p) { return true }
         }
 
         switch kind {

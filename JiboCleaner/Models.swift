@@ -1329,6 +1329,15 @@ struct ReleaseNote: Identifiable {
 enum Changelog {
     /// 顺序必须从新到旧，弹窗按这个顺序取到上次读过的版本为止
     static let all: [ReleaseNote] = [
+        ReleaseNote(version: "1.7.0", title: "长列表换成原生表格，能删的在上、锁住的沉底", items: [
+            "二级列表改用 UIKit 的 UITableView 承载：滚动交给系统滚动视图，行高固定、行复用，几百上千行也不再滑不动",
+            "长按改成挂在表格上的 UILongPressGestureRecognizer（不取消触摸），长按跳 Filza 与上下滑动彻底分开，互不抢手势",
+            "点整行即勾选/取消，右侧复制按钮不变，列表底部留出安全间距",
+            "排序口径改了：还能删的（无关联残留）排最前面，判定为还在用而加锁的一律排在列表底部",
+            "日志/崩溃与临时文件放开：只要在用户可写区内（含 AppGroup、容器、/var/tmp）就能删，智能勾选默认带走",
+            "按 Dopamine / RootHide 3.0.13 的引导链补齐硬保护：/basebin、.jbroot-*、/var/jb、systemhook / launchdhook / libjailbreak、jbctl / opainject、dpkg 与 apt 库、LaunchDaemons、launch_log.txt、preboot 等一律不许删",
+            "保护名单与关联判定同源：命中硬保护或在使用的一律加锁，不参与清理、也不进入智能勾选"
+        ]),
         ReleaseNote(version: "1.6.9", title: "长列表换系统列表，还在用的一律加锁", items: [
             "DEB 插件包、重复文件、大文件、日志/崩溃、dpkg 缓存这些二级页面改用系统列表承载，滚动交给系统，项再多也能滑",
             "新增在用判定索引：读 dpkg status 与每个已装包的 info/*.list，按真实文件归属判断哪些是包自己装的",

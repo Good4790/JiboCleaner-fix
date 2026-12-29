@@ -18,8 +18,13 @@ final class ScanViewModel: ObservableObject {
     @Published private(set) var barFraction: Double = 0
     /// 当前是否持有后台执行权（切到后台后 iOS 给的那段）
     @Published private(set) var hasBackgroundTime = false
-    /// 扫描档位（极速 / 全盘）
-    @Published var mode: ScanMode = .full
+    /// 扫描档位（极速 / 全盘）。
+    /// 单独放进小盒子：切档时只让那一小块 UI 重算，整个扫描页不跟着重建，点按才跟手。
+    let modeBox = ScanModeBox()
+    var mode: ScanMode {
+        get { modeBox.mode }
+        set { modeBox.mode = newValue }
+    }
     /// 回收站镜像
     @Published private(set) var trashEntries: [TrashEntry] = []
     @Published private(set) var trashBytes: Int64 = 0

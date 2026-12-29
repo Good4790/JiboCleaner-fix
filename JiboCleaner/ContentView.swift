@@ -74,6 +74,12 @@ struct ContentView: View {
         .onAppear {
             vm.bindLifecycle()
             vm.loadTrashAsync()
+            // 提前把两档扫描配置算好（要 stat 十几个根，隐根机器上比较贵），
+            // 免得点「开始扫描」时在手指底下现算
+            DispatchQueue.global(qos: .utility).async {
+                _ = ScanConfig.fast
+                _ = ScanConfig.default
+            }
             let pending = Changelog.pending()
             if !pending.isEmpty {
                 whatsNew = pending
@@ -322,36 +328,9 @@ struct ContentView: View {
         }
     }
 
-    /// 极速 / 全盘 切换
+    /// 只用这个极小的子视图观察档位，切档不触发整页重建
     private var modePicker: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 4) {
-                ForEach(ScanMode.allCases) { m in
-                    Button { vm.mode = m } label: {
-                        Text(m.title)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(vm.mode == m ? Color(red: 0.01, green: 0.06, blue: 0.08) : Theme.sub)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(vm.mode == m ? AnyShapeStyle(Theme.hGradient) : AnyShapeStyle(Color.clear))
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(4)
-            .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Theme.card))
-            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(Theme.line, lineWidth: 1))
-
-            Text(vm.mode.hint)
-                .font(.system(size: 10))
-                .foregroundStyle(Theme.sub.opacity(0.85))
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
-        }
-        .frame(maxWidth: 300)
+        ScanModePicker(store: vm.modeBox)
     }
 
     private func chip(_ text: String, _ icon: String) -> some View {
@@ -978,12 +957,53 @@ struct ReportView: View {
     }
 }
 
+// MARK: - 极速 / 全盘 切换
+struct ScanModePicker: View {
+    @ObservedObject var store: ScanModeBox
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 4) {
+                ForEach(ScanMode.allCases) { m in
+                    Button {
+                        guard store.mode != m else { return }
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        store.mode = m
+                    } label: {
+                        Text(m.title)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(store.mode == m ? Color(red: 0.01, green: 0.06, blue: 0.08) : Theme.sub)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(store.mode == m ? AnyShapeStyle(Theme.hGradient) : AnyShapeStyle(Color.clear))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(4)
+            .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Theme.card))
+            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(Theme.line, lineWidth: 1))
+            .animation(.easeOut(duration: 0.15), value: store.mode)
+
+            Text(store.mode.hint)
+                .font(.system(size: 10))
+                .foregroundStyle(Theme.sub.opacity(0.85))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+        }
+        .frame(maxWidth: 300)
+    }
+}
+
 // MARK: - 氛围小动物：扫地小猫
 /// 首页空闲态的活体装饰。纯 SwiftUI 矢量绘制，不用图片资源；
 /// 位置/朝向/弹跳/眨眼/尾巴全部由 TimelineView 一个时间轴驱动，开销只有几十个路径。
 struct MascotStage: View {
     /// 扫描中降到 20fps，省电也不跟扫描线程抢 CPU
-    var fps: Double = 30
+    var fps: Double = 24
     /// 忙碌形态：走得更急、扫帚挥得更快，扫描进行中它也在干活
     var busy: Bool = false
 
@@ -1727,10 +1747,37 @@ struct WhitelistView: View {
     }
 }
 
+// MARK: - 运行环境的数据模型
+enum EnvRowDetail: Equatable { case none, fastRoots, fullRoots }
+
+struct EnvRow: Identifiable {
+    let id = UUID()
+    var title: String
+    var value: String
+    var detail: EnvRowDetail = .none
+}
+
+/// 一个扫描根：环境页二级页逐条列出来，说明它这次到底扫不扫
+struct ScanRootEntry: Identifiable {
+    let id = UUID()
+    var path: String
+    var exists: Bool
+    var isDir: Bool
+    var note: String
+}
+
+struct EnvReport {
+    var rows: [EnvRow] = []
+    var fastRoots: [ScanRootEntry] = []
+    var fullRoots: [ScanRootEntry] = []
+}
+
 // MARK: - 运行环境
 struct EnvView: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var rows: [(String, String)] = []
+    @State private var rows: [EnvRow] = []
+    @State private var fastRoots: [ScanRootEntry] = []
+    @State private var fullRoots: [ScanRootEntry] = []
     @State private var busy = false
     @State private var repairMsg = ""
     @State private var copied = false
@@ -1759,22 +1806,15 @@ struct EnvView: View {
                                             .fill(Theme.card))
                         }
 
-                        ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
-                            HStack(alignment: .top, spacing: 10) {
-                                Text(r.0)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Theme.sub)
-                                    .frame(width: 96, alignment: .leading)
-                                Text(r.1)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(.white.opacity(0.9))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .textSelection(.enabled)
+                        ForEach(rows) { r in
+                            if r.detail == .none {
+                                envRowCard(r)
+                            } else {
+                                NavigationLink(destination: rootsDestination(r)) {
+                                    envRowCard(r, chevron: true)
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .padding(12)
-                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(Theme.card))
                         }
 
                         Text("检测时间 " + Self.stamp(refreshedAt)
@@ -1833,12 +1873,46 @@ struct EnvView: View {
         .background(Theme.background.opacity(0.92))
     }
 
+    /// 一行环境信息；带箭头的行点进去看扫描根明细
+    private func envRowCard(_ r: EnvRow, chevron: Bool = false) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(r.title)
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.sub)
+                .frame(width: 96, alignment: .leading)
+            Text(r.value)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.9))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+            if chevron {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.accent.opacity(0.85))
+                    .padding(.top, 2)
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+        .contentShape(Rectangle())
+    }
+
+    private func rootsDestination(_ r: EnvRow) -> some View {
+        let fast = r.detail == .fastRoots
+        return ScanRootListView(title: r.detail == .fastRoots ? "极速扫描根" : "全盘扫描根",
+                                mode: fast ? .fast : .full,
+                                roots: fast ? fastRoots : fullRoots)
+    }
+
     private func refresh() {
         busy = true
         DispatchQueue.global(qos: .userInitiated).async {
+            ScanConfig.invalidateConfigCache()   // 环境可能变了（换了 .jbroot），缓存必须重算
             let r = EnvSnapshot.load()
             DispatchQueue.main.async {
-                rows = r
+                rows = [EnvRow](r.rows)
+                fastRoots = r.fastRoots
+                fullRoots = r.fullRoots
                 refreshedAt = Date()
                 busy = false
             }
@@ -1847,13 +1921,16 @@ struct EnvView: View {
 
     private func repair() {
         busy = true
-        repairMsg = "正在补建 apt 目录并校正权限…"
+        repairMsg = "正在检查软件源目录…"
         DispatchQueue.global(qos: .userInitiated).async {
             let outcome = ScanEngine.repairAptSkeleton()
+            ScanConfig.invalidateConfigCache()
             let fresh = EnvSnapshot.load()
             DispatchQueue.main.async {
                 repairMsg = outcome.summary
-                rows = fresh
+                rows = [EnvRow](fresh.rows)
+                fastRoots = fresh.fastRoots
+                fullRoots = fresh.fullRoots
                 refreshedAt = Date()
                 busy = false
             }
@@ -1861,7 +1938,13 @@ struct EnvView: View {
     }
 
     private func copyReport() {
-        let text = rows.map { "\($0.0)：\($0.1)" }.joined(separator: "\n")
+        var text = rows.map { "\($0.title)：\($0.value)" }.joined(separator: "\n")
+        if !fastRoots.isEmpty {
+            text += "\n\n[极速扫描根]\n" + fastRoots.map { ($0.exists ? "✓ " : "✗ ") + $0.path }.joined(separator: "\n")
+        }
+        if !fullRoots.isEmpty {
+            text += "\n\n[全盘扫描根]\n" + fullRoots.map { ($0.exists ? "✓ " : "✗ ") + $0.path }.joined(separator: "\n")
+        }
         UIPasteboard.general.string = text
         copied = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
@@ -1874,75 +1957,171 @@ struct EnvView: View {
     }
 }
 
+// MARK: - 扫描根明细（运行环境 → 极速 / 全盘 二级页）
+struct ScanRootListView: View {
+    let title: String
+    let mode: ScanMode
+    let roots: [ScanRootEntry]
+
+    private var live: Int { roots.filter { $0.exists && $0.isDir }.count }
+
+    var body: some View {
+        ZStack {
+            Theme.background.ignoresSafeArea()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(mode == .fast ? "极速扫描根" : "全盘扫描根")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Text("共 \(roots.count) 个根，其中 \(live) 个真实存在、会被遍历"
+                             + (roots.count - live > 0 ? "，\(roots.count - live) 个不存在直接跳过" : ""))
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.sub)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+
+                    ForEach(roots) { e in
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(e.path)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                            HStack(spacing: 6) {
+                                Image(systemName: e.exists && e.isDir ? "checkmark.circle.fill" : "minus.circle")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(e.exists && e.isDir ? Theme.accent : Theme.sub.opacity(0.7))
+                                Text(e.note)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(e.exists && e.isDir ? Theme.accent.opacity(0.9) : Theme.sub.opacity(0.7))
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+                        .opacity(e.exists && e.isDir ? 1 : 0.72)
+                    }
+
+                    Text(mode == .fast
+                         ? "极速档只走这些会产生清理物的根：App 容器、AppGroup、文稿、下载、iCloud 云盘、缓存与日志、临时目录，以及越狱根里的 dpkg/插件区。系统树和相册不进去，所以快。"
+                         : "全盘档从 \"/\" 整盘遍历，并把越狱根单独挂一个根（隐根机器的 .jbroot 藏在 /var/containers 里），相册相似图与重复文件也在这一档。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.sub.opacity(0.8))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 4)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 40)
+            }
+        }
+        .navigationBarTitle(title, displayMode: .inline)
+    }
+}
+
 /// 越狱环境快照：这些是排查「扫不到 / 删不掉」时最需要的几个事实
 struct EnvSnapshot {
-    static func load() -> [(String, String)] {
+    static func load() -> EnvReport {
         let fm = FileManager.default
         let env = JBEnv.shared
         let dpkg = DpkgInfo.load(env.dpkgStatusPaths)
         let injection = InjectionInfo.load(dpkg, env: env)
-        var out: [(String, String)] = []
+        var report = EnvReport()
+        var out: [EnvRow] = []
 
         let dev = UIDevice.current
-        out.append(("系统", "\(dev.systemName) \(dev.systemVersion)"))
-        out.append(("机型", dev.model + " (" + Self.machineName() + ")"))
+        out.append(EnvRow(title: "系统", value: "\(dev.systemName) \(dev.systemVersion)"))
+        out.append(EnvRow(title: "机型", value: dev.model + " (" + Self.machineName() + ")"))
 
         // 越狱方式：以真实目录结构判定，不再靠 /var/jb 是否存在
         var schemeText = env.scheme.title
         if env.scheme == .roothide {
             schemeText += "（dpkg-" + env.scheme.dpkgArch + "）"
         }
-        out.append(("越狱方式", schemeText))
-        out.append(("越狱根", env.displayRoot))
+        out.append(EnvRow(title: "越狱方式", value: schemeText))
+        out.append(EnvRow(title: "越狱根", value: env.displayRoot))
 
         if let arch = dpkg.dominantArch ?? (env.scheme == .none ? nil : env.scheme.dpkgArch) {
-            out.append(("dpkg 架构", arch + (dpkg.dominantArch != nil ? "（按已装包统计）" : "（按越狱方式推断）")))
+            out.append(EnvRow(title: "dpkg 架构",
+                              value: arch + (dpkg.dominantArch != nil ? "（按已装包统计，不含 all）" : "（按越狱方式推断）")))
         } else {
-            out.append(("dpkg 架构", "未检测到"))
+            out.append(EnvRow(title: "dpkg 架构", value: "未检测到"))
         }
 
-        out.append(("注入框架", injection.framework))
+        out.append(EnvRow(title: "注入框架", value: injection.framework))
         if !injection.detail.isEmpty {
-            out.append(("框架位置", injection.detail))
+            out.append(EnvRow(title: "框架位置", value: injection.detail))
         }
 
         let dirs = ScanEngine.existingTweakDirs()
-        out.append(("插件目录", dirs.isEmpty ? "未找到" : "\(dirs.count) 处\n" + dirs.joined(separator: "\n")))
+        out.append(EnvRow(title: "插件目录",
+                          value: dirs.isEmpty ? "未找到" : "\(dirs.count) 处\n" + dirs.joined(separator: "\n")))
 
         if dpkg.statusPath.isEmpty {
-            out.append(("dpkg 数据库", "读不到 status"))
+            out.append(EnvRow(title: "dpkg 数据库", value: "读不到 status"))
         } else {
-            out.append(("dpkg 数据库", dpkg.statusPath + "\n共 \(dpkg.count) 个包"))
+            out.append(EnvRow(title: "dpkg 数据库",
+                              value: dpkg.statusPath + "\n共 \(dpkg.count) 个包"))
         }
 
         let missing = AptEnv.missingDirs()
         let bases = AptEnv.baseDirs
         if bases.isEmpty {
-            out.append(("软件源目录", "当前环境不需要 apt 骨架"))
+            out.append(EnvRow(title: "软件源目录", value: "当前环境不需要 apt 骨架"))
         } else if missing.isEmpty {
-            out.append(("软件源目录", "完整\n" + bases.joined(separator: "\n")))
+            out.append(EnvRow(title: "软件源目录", value: "完整\n" + bases.joined(separator: "\n")))
         } else {
-            out.append(("软件源目录", "缺 \(missing.count) 处\n" + missing.joined(separator: "\n")))
+            out.append(EnvRow(title: "软件源目录",
+                              value: "缺 \(missing.count) 处\n" + missing.joined(separator: "\n")))
         }
 
         // 全盘读取能力：能枚举容器目录说明 no-sandbox 真的生效
         let readable = (try? fm.contentsOfDirectory(atPath: "/private/var/mobile/Containers/Data/Application")) != nil
-        out.append(("全盘读取", readable ? "可用（no-sandbox 生效）" : "受限（只能读本 App 容器）"))
+        out.append(EnvRow(title: "全盘读取", value: readable ? "可用（no-sandbox 生效）" : "受限（只能读本 App 容器）"))
 
-        // 扫描范围：让用户知道极速/全盘各自会走哪些根
-        let fast = ScanConfig.fast
-        out.append(("极速扫描范围", "\(fast.roots.count) 个根 · 深度 \(fast.maxDepth)\n"
-                        + fast.roots.prefix(6).joined(separator: "\n")
-                        + (fast.roots.count > 6 ? "\n…" : "")))
-        let fullRoots = ScanConfig.default.roots
-        out.append(("全盘扫描范围", fullRoots.joined(separator: "\n") + "\n（越狱根已单挂，不会漏）"))
+        // 扫描范围：主行只给数量，点进二级页看每一个根
+        let fastCfg = ScanConfig.fast
+        let fastEntries = rootEntries(ScanConfig.fastCandidates, depth: fastCfg.maxDepth)
+        let fullCfg = ScanConfig.default
+        let fullEntries = rootEntries(ScanConfig.fullCandidates, depth: fullCfg.maxDepth)
+        report.fastRoots = fastEntries
+        report.fullRoots = fullEntries
+
+        let fastLive = fastEntries.filter { $0.exists && $0.isDir }.count
+        out.append(EnvRow(title: "极速扫描范围",
+                          value: "\(fastLive) 个根 · 深度 \(fastCfg.maxDepth) · 点开看全部",
+                          detail: .fastRoots))
+        out.append(EnvRow(title: "全盘扫描范围",
+                          value: "\(fullEntries.filter { $0.exists && $0.isDir }.count) 个根 · 深度 \(fullCfg.maxDepth) · 越狱根单挂，点开看全部",
+                          detail: .fullRoots))
 
         if let size = Self.diskFree() {
-            out.append(("可用空间", ByteFmt.string(size)))
+            out.append(EnvRow(title: "可用空间", value: ByteFmt.string(size)))
         }
-        out.append(("本 App", (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")
-                        + " · " + Self.binaryArch()))
-        return out
+        out.append(EnvRow(title: "本 App",
+                          value: (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")
+                                + " · " + Self.binaryArch()))
+        report.rows = out
+        return report
+    }
+
+    /// 把根列表翻译成「存不存在、扫不扫」的条目
+    static func rootEntries(_ paths: [String], depth: Int) -> [ScanRootEntry] {
+        let fm = FileManager.default
+        return paths.map { p in
+            var isDir: ObjCBool = false
+            let exists = fm.fileExists(atPath: p, isDirectory: &isDir)
+            var note = "不存在，扫描时跳过"
+            if exists {
+                note = isDir.boolValue ? "会扫 · 深度 \(depth)" : "不是目录，跳过"
+            }
+            return ScanRootEntry(path: p, exists: exists, isDir: isDir.boolValue, note: note)
+        }
     }
 
     static func diskFree() -> Int64? {

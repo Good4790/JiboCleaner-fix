@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 // MARK: - 分类
 
@@ -224,6 +225,12 @@ enum VersionCompare {
 }
 
 /// 扫描档位：极速只走「装了东西的地方」，全盘走整盘
+/// 档位状态的小盒子：只有「极速 / 全盘」这一小块界面观察它
+@MainActor
+final class ScanModeBox: ObservableObject {
+    @Published var mode: ScanMode = .full
+}
+
 enum ScanMode: String, CaseIterable, Identifiable {
     case fast, full
     var id: String { rawValue }
@@ -251,19 +258,59 @@ struct ScanConfig {
     /// 增量扫描：上次确认「整棵子树零命中」且 mtime 未变就整块跳过
     var useIncremental: Bool = true
 
-    static var `default`: ScanConfig {
-        // 整盘 + 越狱根：隐根机器的 .jbroot 藏在 /var/containers 里，单独挂一个根更稳，
-        // 也不怕以后 RootHide 换隐藏位置。
-        var roots = ["/"]
-        if let jb = ScanEngine.jbRoot { roots.append(jb) }
-        return ScanConfig(roots: roots, kinds: Set(ItemKind.allCases), maxDepth: 26,
-                          detectDuplicates: true, detectSimilarPhotos: true, useIncremental: true)
+    /// 缓存：这两个配置每次构建都要 stat 十几个目录，
+    /// 隐根机器上 stat 走 RootHide 的路径过滤，比较贵；切档时反复构造会明显卡。
+    /// 放进小盒子而不是静态变量，避免并发检查的麻烦。
+    private final class ConfigCache {
+        static let shared = ConfigCache()
+        private let lock = NSLock()
+        private var fastValue: ScanConfig?
+        private var fullValue: ScanConfig?
+
+        func fast(_ build: () -> ScanConfig) -> ScanConfig {
+            lock.lock()
+            if let v = fastValue { lock.unlock(); return v }
+            lock.unlock()
+            let v = build()
+            lock.lock(); fastValue = v; lock.unlock()
+            return v
+        }
+
+        func full(_ build: () -> ScanConfig) -> ScanConfig {
+            lock.lock()
+            if let v = fullValue { lock.unlock(); return v }
+            lock.unlock()
+            let v = build()
+            lock.lock(); fullValue = v; lock.unlock()
+            return v
+        }
+
+        func invalidate() {
+            lock.lock(); fastValue = nil; fullValue = nil; lock.unlock()
+        }
     }
 
-    /// 极速档：只枚举会产生清理物的根，跳过系统树与相册。
-    /// 越狱根在这里是动态拼的 —— 隐根没有 /var/jb，写死那几个根等于整棵 dpkg/插件区被跳过。
-    static var fast: ScanConfig {
-        let fm = FileManager.default
+    /// 环境变了（重新检测 / 重新越狱换了 .jbroot）之后调用
+    static func invalidateConfigCache() { ConfigCache.shared.invalidate() }
+
+    static var `default`: ScanConfig {
+        ConfigCache.shared.full {
+            // 整盘 + 越狱根：隐根机器的 .jbroot 藏在 /var/containers 里，单独挂一个根更稳，
+            // 也不怕以后 RootHide 换隐藏位置。
+            ScanConfig(roots: fullCandidates, kinds: Set(ItemKind.allCases), maxDepth: 26,
+                       detectDuplicates: true, detectSimilarPhotos: true, useIncremental: true)
+        }
+    }
+
+    /// 全盘档的根（不做存在性过滤，环境页要把「跳过的根」也列出来）
+    static var fullCandidates: [String] {
+        var roots = ["/"]
+        if let jb = ScanEngine.jbRoot { roots.append(jb) }
+        return roots
+    }
+
+    /// 极速档的根（候选全集，含可能不存在的，给环境页展示用）
+    static var fastCandidates: [String] {
         var roots: [String] = [
             "/private/var/mobile/Containers/Data/Application",
             "/private/var/mobile/Containers/Shared/AppGroup",
@@ -287,15 +334,24 @@ struct ScanConfig {
                 jb + "/Library/MobileSubstrate/DynamicLibraries"
             ])
         }
-        // 只留真实存在的根，白排队的帧会把进度条拖成假死
-        var live: [String] = []
-        for r in roots {
-            var isDir: ObjCBool = false
-            if fm.fileExists(atPath: r, isDirectory: &isDir), isDir.boolValue { live.append(r) }
+        return roots
+    }
+
+    /// 极速档：只枚举会产生清理物的根，跳过系统树与相册。
+    /// 越狱根在这里是动态拼的 —— 隐根没有 /var/jb，写死那几个根等于整棵 dpkg/插件区被跳过。
+    static var fast: ScanConfig {
+        ConfigCache.shared.fast {
+            let fm = FileManager.default
+            // 只留真实存在的根，白排队的帧会把进度条拖成假死
+            var live: [String] = []
+            for r in fastCandidates {
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: r, isDirectory: &isDir), isDir.boolValue { live.append(r) }
+            }
+            return ScanConfig(roots: live, kinds: Set(ItemKind.allCases), maxDepth: 8,
+                              detectDuplicates: false, detectSimilarPhotos: false,
+                              useIncremental: true)
         }
-        return ScanConfig(roots: live, kinds: Set(ItemKind.allCases), maxDepth: 8,
-                          detectDuplicates: false, detectSimilarPhotos: false,
-                          useIncremental: true)
     }
 }
 
@@ -1184,6 +1240,13 @@ struct ReleaseNote: Identifiable {
 enum Changelog {
     /// 顺序必须从新到旧，弹窗按这个顺序取到上次读过的版本为止
     static let all: [ReleaseNote] = [
+        ReleaseNote(version: "1.6.2", title: "切档不卡了，扫描根能点开看", items: [
+            "极速 / 全盘切换不再卡：两档扫描配置只算一次并缓存，点按即时反馈，首页动画降到 24 帧",
+            "运行环境的「极速扫描范围」「全盘扫描范围」改成可点，二级页逐条列出每个根、存不存在、扫不扫",
+            "修掉「修复软件源环境」的假失败：apt 目录归 root 所有，不再硬去 chmod，只补缺的目录",
+            "dpkg 架构统计排除 Architecture: all，不会再显示成 all",
+            "「重新检测 / 复制」的报告里会带上两档扫描根的完整清单"
+        ]),
         ReleaseNote(version: "1.6.1", title: "隐根环境全链路修好", items: [
             "运行环境页认 RootHide：越狱根显示真实 .jbroot 目录，不再写「无越狱环境」",
             "新增 dpkg 架构、注入框架（ElleKit 版本）、全盘读取、扫描范围等几行诊断",

@@ -214,9 +214,12 @@ struct DpkgInfo {
 
     var count: Int { packages.count }
 
-    /// 出现次数最多的包架构，用来推断 dpkg 世界里的架构
+    /// 出现次数最多的包架构，用来推断 dpkg 世界里的架构。
+    /// Architecture: all 的脚本/资源包占绝对多数，统计时必须排除，否则永远显示 all。
     var dominantArch: String? {
-        archCounts.max { $0.value < $1.value }?.key
+        archCounts
+            .filter { $0.key.lowercased() != "all" && !$0.key.isEmpty }
+            .max { $0.value < $1.value }?.key
     }
 
     static func load(_ paths: [String], maxBytes: Int = 8 * 1024 * 1024) -> DpkgInfo {
@@ -329,8 +332,12 @@ enum StorePaths {
 // MARK: - apt 目录骨架修复
 struct AptRepairOutcome {
     var checked = 0
+    /// 这次真正补建出来的目录
     var created: [String] = []
-    var fixedPermissions: [String] = []
+    /// 本来就在、而且本 App 有写权限，不需要动
+    var existing: [String] = []
+    /// 本来就在，但归 root / 越狱环境所有：只读，不算失败，也不去 chmod
+    var readOnly: [String] = []
     var failed: [(String, String)] = []
 
     var ok: Bool { failed.isEmpty }
@@ -341,64 +348,69 @@ struct AptRepairOutcome {
         }
         if !ok {
             let first = failed.first.map { "\($0.0)：\($0.1)" } ?? "未知错误"
-            return "修复未完成：检查 \(checked) 处，失败 \(failed.count) 处（\(first)）"
+            return "修复未完成：检查 \(checked) 处，补建 \(created.count) 个，失败 \(failed.count) 处（\(first)）"
         }
-        if created.isEmpty && fixedPermissions.isEmpty {
-            return "软件源目录已完整：检查 \(checked) 处，无需改动"
+        if created.isEmpty {
+            if readOnly.isEmpty {
+                return "软件源目录已完整：检查 \(checked) 处，无需改动"
+            }
+            return "软件源目录已完整：检查 \(checked) 处，其中 \(readOnly.count) 处归越狱环境所有（root 只读，没有改动）"
         }
-        return "已检查 \(checked) 处，补建 \(created.count) 个目录，权限校正 \(fixedPermissions.count) 处"
+        var s = "已检查 \(checked) 处，补建 \(created.count) 个目录"
+        if !readOnly.isEmpty { s += "，\(readOnly.count) 处 root 只读未改动" }
+        return s
     }
 }
 
 enum AptEnv {
     static var baseDirs: [String] { JBEnv.shared.aptDirs }
 
-    /// 缺哪些目录（运行环境页展示用）
-    static func missingDirs() -> [String] {
+    /// 一个 apt 目录该不该存在：目录本身 + 它下面的 partial
+    static func wantedDirs() -> [String] {
         var out: [String] = []
-        let fm = FileManager.default
         for base in baseDirs {
-            for d in [base, base + "/partial"] {
-                var isDir: ObjCBool = false
-                if !fm.fileExists(atPath: d, isDirectory: &isDir) || !isDir.boolValue {
-                    out.append(d)
-                }
-            }
+            out.append(base)
+            out.append(base + "/partial")
         }
         return out
     }
 
+    /// 缺哪些目录（运行环境页展示用）
+    static func missingDirs() -> [String] {
+        let fm = FileManager.default
+        return wantedDirs().filter { d in
+            var isDir: ObjCBool = false
+            return !(fm.fileExists(atPath: d, isDirectory: &isDir) && isDir.boolValue)
+        }
+    }
+
+    /// 只做三件事：缺的补建；已有的不碰；明确的失败说清原因。
+    /// 早前会去 chmod 每一处，但 apt 骨架属于越狱环境（root 所有），
+    /// App 跑在 mobile 身份下改不动权限，报「权限改不动」纯属自找的假失败。
     @discardableResult
     static func ensure() -> AptRepairOutcome {
         let fm = FileManager.default
         var out = AptRepairOutcome()
-        for base in baseDirs {
-            for d in [base, base + "/partial"] {
-                out.checked += 1
-                var isDir: ObjCBool = false
-                if !fm.fileExists(atPath: d, isDirectory: &isDir) {
-                    do {
-                        try fm.createDirectory(atPath: d, withIntermediateDirectories: true)
-                        out.created.append(d)
-                    } catch {
-                        out.failed.append((d, error.localizedDescription))
-                        continue
+        for d in wantedDirs() {
+            out.checked += 1
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: d, isDirectory: &isDir) {
+                if isDir.boolValue {
+                    if fm.isWritableFile(atPath: d) {
+                        out.existing.append(d)
+                    } else {
+                        out.readOnly.append(d)
                     }
-                } else if !isDir.boolValue {
-                    // 同名文件占位：不动它，但要让用户知道这不是目录
+                } else {
                     out.failed.append((d, "同名文件占位，不是目录"))
-                    continue
                 }
-                let attrs = try? fm.attributesOfItem(atPath: d)
-                let mode = (attrs?[.posixPermissions] as? NSNumber)?.intValue ?? 0
-                if mode != 0o755 {
-                    do {
-                        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: d)
-                        out.fixedPermissions.append(d)
-                    } catch {
-                        out.failed.append((d, "权限改不动：\(error.localizedDescription)"))
-                    }
-                }
+                continue
+            }
+            do {
+                try fm.createDirectory(atPath: d, withIntermediateDirectories: true)
+                out.created.append(d)
+            } catch {
+                out.failed.append((d, "建不了（越狱环境目录归 root，需要在终端用 root 补建）：\(error.localizedDescription)"))
             }
         }
         return out

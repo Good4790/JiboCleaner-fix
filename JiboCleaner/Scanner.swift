@@ -1319,6 +1319,9 @@ final class ScanEngine: @unchecked Sendable {
 
         // 系统区 / 越狱根 / 注入框架：默认一律不可删，只有两个明确功能放行
         if isCoreProtected(p) {
+            // 注入框架本体（ellekit / substrate / libhooker / 引导器）任何情况下都不放行，
+            // 否则「插件残留」这一条会把框架自己的 dylib 当成残留列出来。
+            if Self.coreLibs.contains(where: { p.contains($0) }) { return false }
             switch kind {
             case .zombie, .pluginResidue:
                 // 插件残留是插件的卖点功能，且进回收站可撤销；但只认那三种后缀

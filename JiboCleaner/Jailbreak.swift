@@ -53,7 +53,9 @@ struct JBEnv {
         let fm = FileManager.default
 
         // 1) RootHide：/var/containers/Bundle/Application/.jbroot-<16 位十六进制>
-        let hidden = JBEnv.findRootHideRoot(fm)
+        //    目录枚举被隐根过滤挡掉时，退回“本 App 自己的安装路径”反推越狱根：
+        //    RootHide 下 App 实际是从 <jbroot>/Applications/… 注册的，路径里必带 .jbroot-XXXX。
+        let hidden = JBEnv.findRootHideRoot(fm) ?? JBEnv.rootFromBundlePath()
 
         // 2) rootless：/var/jb 是指向 preboot 的软链
         let link = "/var/jb"
@@ -150,6 +152,22 @@ struct JBEnv {
         }
         // 至少像个越狱根（有 usr 或 Library）才算，避免误认空的同名目录
         return bestScore >= 2 ? best : nil
+    }
+
+    /// 从本 App 的 bundle 路径反推隐根：<jbroot>/Applications/Xxx.app
+    /// 只有路径里真的带 .jbroot-XXXX 才认，其他安装位置（有根/无根）自然返回 nil。
+    static func rootFromBundlePath() -> String? {
+        let fm = FileManager.default
+        var comps = Bundle.main.bundlePath.split(separator: "/").map(String.init)
+        guard !comps.isEmpty else { return nil }
+        if comps.last?.hasSuffix(".app") == true { comps.removeLast() }
+        // 允许 app 装在 <jbroot>/Applications 或 <jbroot>/var/…/Applications
+        if comps.last == "Applications" { comps.removeLast() }
+        guard let idx = comps.lastIndex(where: { $0.hasPrefix(".jbroot-") }) else { return nil }
+        let root = "/" + comps[0...idx].joined(separator: "/")
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: root, isDirectory: &isDir), isDir.boolValue else { return nil }
+        return root
     }
 
     /// 保序、按真实路径去重、只留目录
@@ -318,6 +336,9 @@ struct AptRepairOutcome {
     var ok: Bool { failed.isEmpty }
 
     var summary: String {
+        if checked == 0 {
+            return "没找到越狱根，定位不到软件源目录；先在系统上确认越狱是否还在运行"
+        }
         if !ok {
             let first = failed.first.map { "\($0.0)：\($0.1)" } ?? "未知错误"
             return "修复未完成：检查 \(checked) 处，失败 \(failed.count) 处（\(first)）"

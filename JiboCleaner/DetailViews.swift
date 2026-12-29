@@ -56,6 +56,21 @@ enum FilzaBridge {
 }
 
 // MARK: - 某分类下的全部文件
+/// List 的自带底色在本 App 的深色主题里会露出灰白，按系统版本抹掉
+struct ClearListBackground: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 16.0, *) {
+            content.scrollContentBackground(.hidden)
+        } else {
+            content.onAppear {
+                UITableView.appearance().backgroundColor = .clear
+                UITableView.appearance().separatorColor = .clear
+            }
+        }
+    }
+}
+
 struct ItemListView: View {
     let kind: ItemKind
     @ObservedObject var vm: ScanViewModel
@@ -82,42 +97,46 @@ struct ItemListView: View {
     var body: some View {
         // 只算一次：重复文件动辄上千项，每次 body 里重排三遍会很卡
         let list = filtered
-        return ZStack {
-            Theme.background.ignoresSafeArea()
+        // 用系统 List 承载这些长列表：滚动、行高缓存、手势共存都由 UIScrollView 自己管，
+        // 不再用 ScrollView + LazyVStack 自己拼（拼出来的长列表在这台机器上滑不动）。
+        return List {
+            searchField
+                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 4, trailing: 16))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
 
-            ScrollView {
-                // 一层 LazyVStack 铺到底。以前行列表是「外层懒容器里再套一个 LazyVStack」，
-                // 嵌套懒容器算不出总高度，几千行时页面就彻底滑不动（只能看到第一屏）。
-                LazyVStack(spacing: 8) {
-                    searchField
-                        .padding(.horizontal, 16)
-                        .padding(.top, 8)
+            headerCard
+                .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 8, trailing: 16))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
 
-                    headerCard
-                        .padding(.horizontal, 16)
+            ForEach(list) { item in
+                ItemRow(item: item,
+                        selected: vm.isSelected(item),
+                        locked: vm.isLocked(item),
+                        toggle: { vm.toggle(item) },
+                        reveal: { vm.reveal(item) },
+                        filza: { openInFilza(item) })
+                .padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
+                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+            }
 
-                    ForEach(list) { item in
-                        ItemRow(item: item,
-                                selected: vm.isSelected(item),
-                                locked: vm.isLocked(item),
-                                toggle: { vm.toggle(item) },
-                                reveal: { vm.reveal(item) },
-                                filza: { openInFilza(item) })
-                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
-                        .padding(.horizontal, 16)
-                    }
-
-                    if list.isEmpty {
-                        Text(items.isEmpty ? "这一档没有扫到内容" : "没有匹配「\(query)」的条目")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.sub)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 26)
-                    }
-                }
-                .padding(.bottom, 30)
+            if list.isEmpty {
+                Text(items.isEmpty ? "这一档没有扫到内容" : "没有匹配「\(query)」的条目")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.sub)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 26)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
             }
         }
+        .listStyle(.plain)
+        .modifier(ClearListBackground())
+        .background(Theme.background)
         .navigationBarTitle(kind.rawValue, displayMode: .inline)
         .navigationBarItems(trailing: menuButton)
     }

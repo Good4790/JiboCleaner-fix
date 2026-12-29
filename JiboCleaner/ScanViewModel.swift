@@ -331,7 +331,8 @@ final class ScanViewModel: ObservableObject {
         }
         let picked = r.items.filter { it in
             guard it.kind.defaultSelected else { return false }
-            if it.size <= 0 && it.kind != .empty { return false }
+            // 0 字节的临时文件同样是废物，一起勾上
+            if it.size <= 0 && it.kind != .empty && it.kind != .temp { return false }
             return ScanEngine.isDeletable(it)
         }
         selectedPaths = Set(picked.map { $0.path })

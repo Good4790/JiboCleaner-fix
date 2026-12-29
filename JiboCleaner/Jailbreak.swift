@@ -416,3 +416,294 @@ enum AptEnv {
         return out
     }
 }
+
+
+// MARK: - 「这些文件还在被用吗」索引
+//
+// 此前「插件残留配置 / 插件残留文件 / App 卸载残留 / dpkg 缓存 / DEB 插件包」五类
+// 只按名字推断，结果把还在用的东西也列成残留：plist 旁边就是同名 dylib（TweakInject
+// 与 DynamicLibraries 分处不同目录、大小写不一致、名字带 Prefs/Settings 后缀都算漏），
+// .bundle 的插件本体在另一个目录，偏好文件属于已安装的插件包而不是 App……
+// 这里把「已安装包 → 它装了哪些文件」「注入目录里有哪些 dylib / 面板」「apt 配了哪些源」
+// 三份事实收在一起，供检测与加锁统一判定。
+final class UsageIndex {
+    static let shared = UsageIndex()
+    private let fm = FileManager.default
+    private let lock = NSLock()
+    private var loaded = false
+
+    /// 已安装包名（小写）
+    private(set) var installedPackages: Set<String> = []
+    /// 已安装包的版本（小写包名 -> 版本）
+    private(set) var packageVersions: [String: String] = [:]
+    /// 已安装包装过的文件（归一化路径，精确匹配）
+    private(set) var ownedPaths: Set<String> = []
+    /// 已安装包装过的目录（dpkg .list 里带尾斜杠的那些）
+    private(set) var ownedDirs: Set<String> = []
+    /// 归属路径的「尾巴」（末三段）：dpkg .list 与真机路径的越狱根前缀写法不一致时兜底
+    private(set) var ownedTails: Set<String> = []
+    /// 注入目录里的 dylib 名字（归一化 stem）
+    private(set) var dylibStems: Set<String> = []
+    /// 注入目录里的滤镜 plist 名字
+    private(set) var filterStems: Set<String> = []
+    /// 设置面板（PreferenceBundle / PreferenceLoader 入口）名字
+    private(set) var panelStems: Set<String> = []
+    /// apt 里配置的软件源主机名
+    private(set) var sourceHosts: Set<String> = []
+
+    func loadIfNeeded() {
+        lock.lock(); defer { lock.unlock() }
+        guard !loaded else { return }
+        loaded = true
+        rebuild()
+    }
+
+    /// 清理过文件 / 装过包之后要让索引重来
+    func invalidate() {
+        lock.lock(); defer { lock.unlock() }
+        loaded = false
+        loaded = true
+        rebuild()
+    }
+
+    // MARK: 归一化
+    /// 统一成「越狱根内相对路径」：小写、去 /private 前缀、去 .jbroot-xxx / /var/jb 前缀
+    static func rel(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while s.contains("//") { s = s.replacingOccurrences(of: "//", with: "/") }
+        while s.hasPrefix("./") { s = String(s.dropFirst(2)) }
+        if !s.hasPrefix("/") { s = "/" + s }
+        s = ScanEngine.realJB(ScanEngine.canonical(s)).lowercased()
+        if let r = ScanEngine.jbRoot?.lowercased(), !r.isEmpty {
+            if s == r { s = "/" }
+            else if s.hasPrefix(r + "/") { s = String(s.dropFirst(r.count)) }
+        }
+        if s.hasPrefix("/var/jb/") { s = String(s.dropFirst("/var/jb".count)) }
+        while s.contains("//") { s = s.replacingOccurrences(of: "//", with: "/") }
+        if s.count > 1, s.hasSuffix("/") { s.removeLast() }
+        return s
+    }
+
+    /// 插件名归一化：去掉后缀与常见装饰词，用于「面板 / 配置 / dylib 是不是同一套东西」
+    static func stemKey(_ raw: String) -> String {
+        var s = raw.lowercased()
+        for suf in [".dylib", ".plist", ".bundle", ".disabled"] where s.hasSuffix(suf) {
+            s = String(s.dropLast(suf.count))
+            break
+        }
+        s = s.replacingOccurrences(of: " ", with: "")
+        for w in ["preferences", "preference", "prefs", "pref", "settings", "setting", "panel"] {
+            if s.hasSuffix(w), s.count > w.count + 2 { s = String(s.dropLast(w.count)) }
+        }
+        return s
+    }
+
+    /// .list 里一行 → 归属集合。只按「包自己写下的这条路径」精确记，
+    /// 不往上展开父目录：否则 /Library、/var/mobile 这些公共目录也会变成
+    /// 「被已装包拥有」，等于把整机都判成在用，什么残留都扫不出来。
+    /// 末三段路径（不足三段就全用），用来跨「隐根 / /var/jb / 真实根」三种写法对齐
+    static func tail(_ p: String) -> String {
+        let parts = p.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return "" }
+        return parts.suffix(3).joined(separator: "/")
+    }
+
+    private func addOwned(_ raw: String) {
+        let wasDir = raw.hasSuffix("/")
+        let r = Self.rel(raw)
+        guard !r.isEmpty, r != "/" else { return }
+        if wasDir || ownedDirs.contains(r) { ownedDirs.insert(r) } else { ownedPaths.insert(r) }
+        ownedTails.insert(Self.tail(r))
+    }
+
+    // MARK: 建索引
+    private func rebuild() {
+        installedPackages.removeAll(); packageVersions.removeAll()
+        ownedPaths.removeAll(); ownedDirs.removeAll(); ownedTails.removeAll(); dylibStems.removeAll(); filterStems.removeAll()
+        panelStems.removeAll(); sourceHosts.removeAll()
+
+        // 1) dpkg status：装了什么包、什么版本
+        let dpkg = DpkgInfo.load(JBEnv.shared.dpkgStatusPaths)
+        for (name, ver) in dpkg.packages where !name.isEmpty {
+            let n = name.lowercased()
+            installedPackages.insert(n)
+            packageVersions[n] = ver
+        }
+
+        // 2) dpkg info/*.list：每个已安装包真实装了哪些文件（最硬的「在用」证据）
+        if !dpkg.statusPath.isEmpty {
+            let infoDir = (dpkg.statusPath as NSString).deletingLastPathComponent + "/info"
+            if let names = try? fm.contentsOfDirectory(atPath: infoDir) {
+                for n in names where n.hasSuffix(".list") {
+                    guard let txt = try? String(contentsOfFile: infoDir + "/" + n, encoding: .utf8) else { continue }
+                    for line in txt.split(separator: "\n") {
+                        let l = String(line).trimmingCharacters(in: .whitespaces)
+                        if l.isEmpty || l == "/." || l == "." { continue }
+                        addOwned(l)
+                    }
+                }
+            }
+        }
+
+        // 3) 注入目录里的东西：dylib、滤镜 plist、设置面板
+        for dir in ScanEngine.existingTweakDirs() {
+            guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for n in names {
+                let low = n.lowercased()
+                if low.hasSuffix(".dylib") { dylibStems.insert(Self.stemKey(n)) }
+                else if low.hasSuffix(".plist") { filterStems.insert(Self.stemKey(n)) }
+                else if low.hasSuffix(".bundle") { panelStems.insert(Self.stemKey(n)) }
+            }
+        }
+        // 设置面板目录（有根 / 无根 / 隐根三种写法都看）
+        var pbDirs = ["/Library/PreferenceBundles", "/var/jb/Library/PreferenceBundles"]
+        if let jb = ScanEngine.jbRoot { pbDirs.append(jb + "/Library/PreferenceBundles") }
+        for dir in Set(pbDirs) {
+            guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for n in names where n.lowercased().hasSuffix(".bundle") {
+                panelStems.insert(Self.stemKey(n))
+            }
+        }
+        // PreferenceLoader 入口：面板还挂在设置里 = 插件在用
+        var plDirs = ["/Library/PreferenceLoader/Preferences", "/var/jb/Library/PreferenceLoader/Preferences"]
+        if let jb = ScanEngine.jbRoot { plDirs.append(jb + "/Library/PreferenceLoader/Preferences") }
+        for dir in Set(plDirs) {
+            guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for n in names where n.lowercased().hasSuffix(".plist") {
+                panelStems.insert(Self.stemKey(n))
+            }
+        }
+
+        // 4) apt 配置里还有效的软件源
+        var srcFiles: [String] = []
+        var srcDirs: [String] = []
+        func push(_ base: String) {
+            srcFiles.append(base + "/sources.list")
+            srcDirs.append(base + "/sources.list.d")
+        }
+        push("/etc/apt")
+        push("/var/jb/etc/apt")
+        if let jb = ScanEngine.jbRoot { push(jb + "/etc/apt") }
+        for f in srcFiles {
+            guard let txt = try? String(contentsOfFile: f, encoding: .utf8) else { continue }
+            for line in txt.split(separator: "\n") {
+                let l = String(line).trimmingCharacters(in: .whitespaces)
+                if l.isEmpty || l.hasPrefix("#") { continue }
+                for tok in l.split(separator: " ") {
+                    let t = String(tok)
+                    if let host = Self.host(of: t) { sourceHosts.insert(host) }
+                }
+            }
+        }
+        for d in srcDirs {
+            guard let names = try? fm.contentsOfDirectory(atPath: d) else { continue }
+            for n in names where n.hasSuffix(".list") || n.hasSuffix(".sources") {
+                guard let txt = try? String(contentsOfFile: d + "/" + n, encoding: .utf8) else { continue }
+                for line in txt.split(separator: "\n") {
+                    let l = String(line).trimmingCharacters(in: .whitespaces)
+                    if l.isEmpty || l.hasPrefix("#") { continue }
+                    for tok in l.split(separator: " ") {
+                        if let host = Self.host(of: String(tok)) { sourceHosts.insert(host) }
+                    }
+                }
+            }
+        }
+    }
+
+    static func host(of token: String) -> String? {
+        var t = token
+        if let r = t.range(of: "://") { t = String(t[r.upperBound...]) }
+        guard t.contains("."), !t.hasPrefix(".") else { return nil }
+        t = t.split(separator: "/").first.map(String.init) ?? t
+        t = t.split(separator: ":").first.map(String.init) ?? t
+        return t.lowercased()
+    }
+
+    // MARK: 查询
+    func isInstalledPackage(_ name: String) -> Bool {
+        loadIfNeeded()
+        let n = name.lowercased()
+        if installedPackages.contains(n) { return true }
+        // 有些偏好文件名带后缀（com.foo.bar.settings），退一步按前缀找包
+        return installedPackages.contains { n.hasPrefix($0 + ".") }
+    }
+
+    /// 这条路径是不是某个已安装包自己装的（dpkg .list 精确命中）
+    func isOwned(_ path: String) -> Bool {
+        loadIfNeeded()
+        let r = Self.rel(path)
+        if ownedPaths.contains(r) { return true }
+        if ownedDirs.contains(r) { return true }
+        let t = Self.tail(r)
+        return t.contains("/") && ownedTails.contains(t)
+    }
+
+    /// 任一注入目录里还有这个插件本体的 dylib（名字相近也算）
+    func hasDylib(_ name: String) -> Bool {
+        loadIfNeeded()
+        return Self.match(name, in: dylibStems)
+    }
+
+    /// 还有这个插件的滤镜 plist（会被加载）
+    func hasFilter(_ name: String) -> Bool {
+        loadIfNeeded()
+        return Self.match(name, in: filterStems)
+    }
+
+    /// 还有这个插件的设置面板 / PreferenceLoader 入口
+    func hasPanel(_ name: String) -> Bool {
+        loadIfNeeded()
+        return Self.match(name, in: panelStems)
+    }
+
+    /// 插件本体还在（dylib、面板任意一个都在，就算在用）
+    func pluginAlive(_ name: String) -> Bool {
+        hasDylib(name) || hasPanel(name)
+    }
+
+    /// 两个名字指的是不是同一个插件：大小写、lib 前缀、Prefs/Settings 这类装饰词、
+    /// 只差一个版本数字尾巴，都算同一个。真机上插件名和面板名经常差一截。
+    static func looseMatch(_ rawA: String, _ rawB: String) -> Bool {
+        var a = stemKey(rawA), b = stemKey(rawB)
+        if a.hasPrefix("lib"), a.count > 6 { a = String(a.dropFirst(3)) }
+        if b.hasPrefix("lib"), b.count > 6 { b = String(b.dropFirst(3)) }
+        if a == b { return !a.isEmpty }
+        guard a.count >= 4, b.count >= 4 else { return false }
+        if a.hasPrefix(b) || b.hasPrefix(a) { return true }
+        let digits = CharacterSet.decimalDigits
+        return a.trimmingCharacters(in: digits) == b.trimmingCharacters(in: digits)
+    }
+
+    private static func match(_ name: String, in set: Set<String>) -> Bool {
+        let key = stemKey(name)
+        guard key.count >= 4 else { return false }
+        if set.contains(key) { return true }
+        for s in set where s.count >= 4 {
+            if looseMatch(s, key) { return true }
+        }
+        return false
+    }
+
+    /// apt 缓存文件是不是某个还在用的源 / 已装包留下的
+    func aptFileInUse(_ fileName: String) -> Bool {
+        loadIfNeeded()
+        let low = fileName.lowercased()
+        // 软件源索引：repo.xxx.com__Packages → 该源还配着就算在用
+        if let r = low.range(of: "__") {
+            let head = String(low[..<r.lowerBound])
+            if sourceHosts.contains(head) { return true }
+            if sourceHosts.contains(where: { head.contains($0) }) { return true }
+            return false
+        }
+        // 下载下来的 deb：pkg_ver_arch.deb → 同名包已装就别动
+        if low.hasSuffix(".deb") {
+            let parts = low.split(separator: "_")
+            if let first = parts.first {
+                let pkg = String(first)
+                if installedPackages.contains(pkg) { return true }
+                if installedPackages.contains(where: { pkg == $0 || pkg.hasPrefix($0 + "-") }) { return true }
+            }
+        }
+        return false
+    }
+}

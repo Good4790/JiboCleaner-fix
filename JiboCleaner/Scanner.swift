@@ -367,6 +367,7 @@ final class ScanEngine: @unchecked Sendable {
     private func preflight() {
         // 老版本可能把 lists / archives 整目录删过，这里先补回来，Sileo 才能正常刷新
         ScanEngine.ensureAptSkeleton()
+        UsageIndex.shared.loadIfNeeded()
         loadInstalledApps()
         loadContainerOwners()
         loadAppResidue()
@@ -475,32 +476,45 @@ final class ScanEngine: @unchecked Sendable {
     private func loadZombieTweaks() {
         let dirs = ScanEngine.existingTweakDirs()
         tweakDirsChecked = dirs.count
+        UsageIndex.shared.loadIfNeeded()
         var seenBase = Set<String>()
         for dir in dirs {
             guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            // 同一个目录里现存的 dylib 名字，先收一份（真机上常有 libXxx.dylib / XxxPrefs.dylib 的写法）
+            let localDylibs = names.filter { $0.lowercased().hasSuffix(".dylib") }
             for name in names where name.hasSuffix(".plist") {
                 let base = String(name.dropLast(6))
                 guard seenBase.insert(base.lowercased()).inserted else { continue }
                 let plistPath = dir + "/" + name
-                let dylibPath = dir + "/" + base + ".dylib"
-                var dead = !fm.fileExists(atPath: dylibPath)
-                if !dead,
-                   let d = try? Data(contentsOf: URL(fileURLWithPath: plistPath), options: .mappedIfSafe),
-                   let pl = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil) as? [String: Any],
-                   let filter = pl["Filter"] as? [String: Any],
-                   let bundles = filter["Bundles"] as? [String], !bundles.isEmpty {
-                    // 过滤器里的宿主 App 一个都不在，插件永远注入不上
-                    dead = !bundles.contains { installedIDs.contains($0.lowercased()) }
+
+                // 四条「还在用」证据，任一成立就照列但锁死，绝不参与清理
+                var alive = false
+                var note = "dylib 已不存在"
+                if fm.fileExists(atPath: dir + "/" + base + ".dylib")
+                    || localDylibs.contains(where: { UsageIndex.looseMatch($0, name) }) {
+                    alive = true
+                    note = "同目录里 dylib 还在 · 已锁定"
+                } else if UsageIndex.shared.hasDylib(base) {
+                    alive = true
+                    note = "别的注入目录里 dylib 还在 · 已锁定"
+                } else if UsageIndex.shared.hasPanel(base) {
+                    alive = true
+                    note = "设置面板 / 入口还在 · 已锁定"
+                } else if UsageIndex.shared.isOwned(plistPath) {
+                    alive = true
+                    note = "属于已安装包装的文件 · 已锁定"
                 }
-                guard dead else { continue }
-                let size = (try? fm.attributesOfItem(atPath: plistPath))?[.size] as? NSNumber
-                let mtime = ((try? fm.attributesOfItem(atPath: plistPath))?[.modificationDate] as? Date) ?? Date()
+
+                let attrs = try? fm.attributesOfItem(atPath: plistPath)
+                let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                let mtime = (attrs?[.modificationDate] as? Date) ?? Date()
                 record(ScanItem(path: ScanEngine.virtualJB(plistPath),
-                                size: size?.int64Value ?? 0,
+                                size: size,
                                 kind: .zombie,
                                 mtime: mtime,
                                 displayName: name,
-                                subtitle: "dylib 已不存在"))
+                                subtitle: note,
+                                inUse: alive))
             }
         }
     }
@@ -532,9 +546,23 @@ final class ScanEngine: @unchecked Sendable {
             guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
             for n in names where n.lowercased().hasSuffix(".dylib") {
                 let stem = String(n.lowercased().dropLast(6))
-                guard !plistStems.contains(stem) else { continue }
                 guard !coreHints.contains(where: { stem.contains($0) }) else { continue }
                 let full = dir + "/" + n
+
+                // 还在用：有滤波器（会被加载）/ 有面板接管 / 已被某个已装包装过
+                var alive = false
+                var note = "孤立 dylib · 没有滤波器 plist，不会被加载"
+                if plistStems.contains(stem) || UsageIndex.shared.hasFilter(stem) {
+                    alive = true
+                    note = "滤波器 plist 还在 · 已锁定"
+                } else if UsageIndex.shared.hasPanel(stem) {
+                    alive = true
+                    note = "设置面板还在 · 已锁定"
+                } else if UsageIndex.shared.isOwned(full) {
+                    alive = true
+                    note = "属于已安装包装的文件 · 已锁定"
+                }
+
                 let attrs = try? fm.attributesOfItem(atPath: full)
                 let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
                 guard size > 0 else { continue }
@@ -543,7 +571,8 @@ final class ScanEngine: @unchecked Sendable {
                                 kind: .pluginResidue,
                                 mtime: (attrs?[.modificationDate] as? Date) ?? Date(),
                                 displayName: n,
-                                subtitle: "孤立 dylib · 没有滤波器 plist，不会被加载"))
+                                subtitle: note,
+                                inUse: alive))
             }
         }
 
@@ -561,9 +590,23 @@ final class ScanEngine: @unchecked Sendable {
             guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
             for n in names where n.lowercased().hasSuffix(".bundle") {
                 let stem = String(n.lowercased().dropLast(7))
-                // 有 dylib 就说明插件本体还在，别动它的设置面板
-                guard !dylibStems.contains(stem) else { continue }
                 let full = dir + "/" + n
+
+                // 只用插件本体 dylib / 滤镜当证据：面板自己还在，证明不了自己在用
+                var alive = false
+                var note = "残留设置面板 · 对应插件 dylib 已不存在"
+                if dylibStems.contains(stem) || dylibStems.contains(where: { UsageIndex.looseMatch($0, stem) })
+                    || UsageIndex.shared.hasDylib(stem) {
+                    alive = true
+                    note = "插件 dylib 还在 · 已锁定"
+                } else if UsageIndex.shared.hasFilter(stem) {
+                    alive = true
+                    note = "滤波器 plist 还在 · 已锁定"
+                } else if UsageIndex.shared.isOwned(full) {
+                    alive = true
+                    note = "属于已安装包装的目录 · 已锁定"
+                }
+
                 guard let size = dirSize(full), size > 0 else { continue }
                 let mtime = ((try? fm.attributesOfItem(atPath: full))?[.modificationDate] as? Date) ?? Date()
                 record(ScanItem(path: ScanEngine.virtualJB(full),
@@ -571,7 +614,8 @@ final class ScanEngine: @unchecked Sendable {
                                 kind: .pluginResidue,
                                 mtime: mtime,
                                 displayName: n,
-                                subtitle: "残留设置面板 · 对应插件 dylib 已不存在"))
+                                subtitle: note,
+                                inUse: alive))
             }
         }
 
@@ -590,6 +634,8 @@ final class ScanEngine: @unchecked Sendable {
                 guard !target.isEmpty else { continue }
                 let stem = ((target as NSString).lastPathComponent as NSString).deletingPathExtension.lowercased()
                 guard !liveBundles.contains(stem) else { continue }
+                if UsageIndex.shared.isOwned(full) { continue }
+                if UsageIndex.shared.hasPanel(stem) { continue }
                 let size = ((try? fm.attributesOfItem(atPath: full))?[.size] as? NSNumber)?.int64Value ?? 0
                 record(ScanItem(path: ScanEngine.virtualJB(full),
                                 size: size,
@@ -617,12 +663,15 @@ final class ScanEngine: @unchecked Sendable {
                 guard (attrs[.type] as? FileAttributeType) == .typeRegular else { continue }
                 let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
                 guard size >= config.minSize else { continue }
+                let inUse = UsageIndex.shared.aptFileInUse(n)
                 record(ScanItem(path: ScanEngine.virtualJB(full),
                                 size: size,
                                 kind: .apt,
                                 mtime: (attrs[.modificationDate] as? Date) ?? Date(),
                                 displayName: n,
-                                subtitle: "apt 缓存文件 · 目录骨架会保留"))
+                                subtitle: inUse ? "对应软件源还在用 / 包已安装 · 已锁定"
+                                                : "apt 缓存文件 · 目录骨架会保留",
+                                inUse: inUse))
             }
         }
     }
@@ -646,6 +695,17 @@ final class ScanEngine: @unchecked Sendable {
     // MARK: App 卸载残留（容器之外：偏好文件 / 缓存目录 / 界面状态）
     /// 判定依据：偏好文件名就是 bundle id，而这个 id 不在已装 App 列表里。
     /// 系统 App 与插件偏好一律排除，避免把 com.apple.* 或 local.jibo.* 当残留删掉。
+    /// 这个标识（可能带 .banner / .settings 这类尾巴）是不是已安装包的——插件偏好常这么写
+    private func relatedToInstalledPackage(_ bid: String) -> Bool {
+        UsageIndex.shared.loadIfNeeded()
+        var parts = bid.lowercased().split(separator: ".").map(String.init)
+        while parts.count >= 2 {
+            if UsageIndex.shared.isInstalledPackage(parts.joined(separator: ".")) { return true }
+            parts.removeLast()
+        }
+        return false
+    }
+
     private func loadAppResidue() {
         guard config.kinds.contains(.appResidue) else { return }
 
@@ -655,6 +715,7 @@ final class ScanEngine: @unchecked Sendable {
             if low.hasPrefix("com.apple.") { return false }          // 系统组件大量用到偏好文件
             if low.contains("jibo") { return false }                  // 本机插件自己的偏好
             if low.hasPrefix("group.") { return false }               // App 组共享，映射不到单个 App
+            if low.hasPrefix("systemgroup.") { return false }         // 系统组（iCloud 等）
             if low.hasPrefix("com.apple") { return false }
             return true
         }
@@ -667,6 +728,9 @@ final class ScanEngine: @unchecked Sendable {
                 let bid = String(n.dropLast(6))
                 guard looksLikeAppID(bid), !installedIDs.contains(bid.lowercased()) else { continue }
                 let full = dir + "/" + n
+                // 插件包的偏好（包名就是 bundle id）→ 包里还在装，别当 App 残留
+                if relatedToInstalledPackage(bid) { continue }
+                if UsageIndex.shared.isOwned(full) { continue }
                 guard let attrs = try? fm.attributesOfItem(atPath: full) else { continue }
                 let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
                 record(ScanItem(path: full, size: size, kind: .appResidue,
@@ -682,6 +746,7 @@ final class ScanEngine: @unchecked Sendable {
             guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
             for n in names {
                 guard looksLikeAppID(n), !installedIDs.contains(n.lowercased()) else { continue }
+                if relatedToInstalledPackage(n) { continue }
                 let full = dir + "/" + n
                 var isDir: ObjCBool = false
                 guard fm.fileExists(atPath: full, isDirectory: &isDir), isDir.boolValue else { continue }
@@ -699,6 +764,7 @@ final class ScanEngine: @unchecked Sendable {
             for n in names where n.hasSuffix(".savedState") {
                 let bid = String(n.dropLast(11))
                 guard looksLikeAppID(bid), !installedIDs.contains(bid.lowercased()) else { continue }
+                if relatedToInstalledPackage(bid) { continue }
                 let full = stateDir + "/" + n
                 guard let size = dirSize(full), size > 0 else { continue }
                 record(ScanItem(path: full, size: size, kind: .appResidue,
@@ -1037,11 +1103,16 @@ final class ScanEngine: @unchecked Sendable {
             }
             let mine = JBEnv.shared.scheme.dpkgArch
             let cross = (mine != "未知" && a != mine) ? " · 非本机架构" : ""
+            let pkgName = pkg ?? ""
+            let installed = !pkgName.isEmpty && UsageIndex.shared.isInstalledPackage(pkgName)
             return ScanItem(path: path, size: size, kind: .deb, mtime: mtime,
                             groupKey: "\(pkg ?? path)|\(scheme)|\(a)",
                             displayName: pkg ?? (name as NSString).deletingPathExtension,
-                            subtitle: "v\(ver ?? "?") · \(scheme)\(cross)",
-                            versionString: ver ?? "")
+                            subtitle: "v\(ver ?? "?") · \(scheme)\(cross)"
+                                + (installed ? " · 已安装，已锁定" : ""),
+                            versionString: ver ?? "",
+                            package: pkgName,
+                            inUse: installed)
         }
 
         // 以下类别会真正删文件，只落在可写用户区域
@@ -1221,7 +1292,11 @@ final class ScanEngine: @unchecked Sendable {
         }
     }
 
-    static func isDeletable(_ item: ScanItem) -> Bool { isDeletable(item.path, kind: item.kind) }
+    static func isDeletable(_ item: ScanItem) -> Bool {
+        // 检测阶段已确认「还在用 / 与已装包有关联」的，照样列出来但锁死
+        if item.inUse { return false }
+        return isDeletable(item.path, kind: item.kind)
+    }
     static func isDeletionProtected(_ item: ScanItem) -> Bool { !isDeletable(item) }
 
     // MARK: - 系统 / 越狱核心硬保护

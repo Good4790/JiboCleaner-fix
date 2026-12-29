@@ -84,12 +84,12 @@ enum ItemKind: String, CaseIterable, Identifiable, Hashable {
         case .ipa: return "IPA/TIPA App 安装包，删了要重新找。只列不选。"
         case .deb: return "已装/备用的插件包，删了要从源重下。只列不选。"
         case .orphan: return "App 已卸载，数据容器还留着。内含 Documents 与偏好，删后该 App 的存档、登录态全部消失；删前请先看容器里的文件名确认不是还在用的 App。"
-        case .zombie: return "插件 dylib 已不存在，只剩过滤器 plist 留在 DynamicLibraries 里。"
-        case .pluginResidue: return "孤立 dylib（没有滤镜 plist，不会被加载）、残留设置面板、失效设置入口。按名称推断，删前请确认插件确已卸载。"
+        case .zombie: return "只用于判断插件是否已卸载的过滤器 plist。dylib、面板、已装包归属任一还在就标已锁定。"
+        case .pluginResidue: return "孤立 dylib（没有滤波器不会被加载）、残留设置面板、失效设置入口。插件本体还在的一律锁定。"
         case .apt: return "apt 下载的 deb 缓存与软件源索引。只删文件，lists / archives 目录与 partial 一律保留，Sileo 不会因此打不开。"
         case .appCache: return "App 的 Library/Caches，删了 App 会自己重建。"
         case .sysCache: return "系统与用户缓存目录，重启后重建。"
-        case .log: return "日志、崩溃报告 .ips/.crash，删了无法回溯。默认不勾。"
+        case .log: return "日志、崩溃报告 .ips/.crash，删了无法回溯。默认勾选，想留就手动取消。"
         case .temp: return "tmp/ 下的临时文件，进程退出即失效。"
         case .junk: return ".DS_Store、.pyc、.o、.orig 等编译与编辑器残留。"
         case .dup: return "内容完全相同的多份副本，同组只保留最新一份。"
@@ -114,6 +114,10 @@ struct ScanItem: Identifiable, Hashable {
     var versionString: String = ""
     /// 归属 App 的 bundle id（空 = 共享/系统，不属于某个 App）
     var owner: String = ""
+    /// deb 控制文件里的 Package 名（只有 .deb 有）
+    var package: String = ""
+    /// 检测时已确认「还在被使用 / 与已装包有关联」：照样列出来，但加锁不许勾选
+    var inUse: Bool = false
     var url: URL { URL(fileURLWithPath: path) }
     static func == (a: ScanItem, b: ScanItem) -> Bool { a.path == b.path && a.size == b.size }
     func hash(into h: inout Hasher) { h.combine(path); h.combine(size) }
@@ -1325,6 +1329,16 @@ struct ReleaseNote: Identifiable {
 enum Changelog {
     /// 顺序必须从新到旧，弹窗按这个顺序取到上次读过的版本为止
     static let all: [ReleaseNote] = [
+        ReleaseNote(version: "1.6.9", title: "长列表换系统列表，还在用的一律加锁", items: [
+            "DEB 插件包、重复文件、大文件、日志/崩溃、dpkg 缓存这些二级页面改用系统列表承载，滚动交给系统，项再多也能滑",
+            "新增在用判定索引：读 dpkg status 与每个已装包的 info/*.list，按真实文件归属判断哪些是包自己装的",
+            "残留插件配置：同目录还有同名或近名的 dylib、别的注入目录还有它的 dylib、设置面板或入口还挂着、plist 属于已装包，任一成立就判在用",
+            "插件残留文件：.bundle 面板的同根 dylib 还在、滤波器 plist 还在，都算在用；孤立 dylib 有滤波器或面板接管就不算残留",
+            "App 卸载残留：偏好/缓存/界面状态先比对已装 App 名单，再按包名前缀回查 dpkg，装着的插件偏好不会被当成 App 残留",
+            "dpkg 缓存：源索引对照 apt 里仍配置的源，deb 缓存对照已装包版本，对得上的算在用",
+            "DEB 插件包：包名在已装列表里就标「已安装，已锁定」",
+            "在用的一律照旧列出来，但加锁不许勾选，智能勾选自动跳过"
+        ]),
         ReleaseNote(version: "1.6.8", title: "长列表能滑了，改标注顶在键盘上方", items: [
             "行里的长按改成与列表滚动同时识别：以前独占的长按会抢走拖动手势，条目一多整页就滑不动",
             "DEB 插件包、重复文件这类列表现在跟手滚动",

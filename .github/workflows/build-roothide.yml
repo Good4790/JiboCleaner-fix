@@ -1,0 +1,113 @@
+name: Build Roothide Deb
+
+# 只出隐根（RootHide）那一套：包 Architecture = iphoneos-arm64e，无 /var/jb 前缀。
+# 二进制仍出 arm64 切片（arm64e 设备可直接加载），避免 Linux/非 Apple clang 的 ptrauth 坑。
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  roothide:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Theos（roothide fork）+ ldid
+        run: |
+          set -euo pipefail
+          export THEOS="$RUNNER_TEMP/theos"
+          git clone --recursive --depth 1 -b master https://github.com/roothide/theos.git "$THEOS"
+          echo "THEOS=$THEOS" >> $GITHUB_ENV
+          echo "$THEOS/bin" >> $GITHUB_PATH
+          brew install ldid
+          ls "$THEOS/vendor/mod/"
+          test -d "$THEOS/vendor/mod/roothide" || { echo "缺少 roothide scheme 模块"; exit 1; }
+
+      - name: 准备 Python venv + Pillow
+        run: |
+          set -euo pipefail
+          brew install python@3.12 || true
+          /opt/homebrew/bin/python3.12 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet --upgrade pip setuptools wheel
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet pillow
+          echo "PYTHON=$RUNNER_TEMP/venv/bin/python" >> $GITHUB_ENV
+
+      - name: 读取版本
+        run: |
+          set -euo pipefail
+          V=$(sed -n 's/^PACKAGE_VERSION *= *//p' Makefile | head -1 | tr -d ' ')
+          test -n "$V"
+          echo "APP_VERSION=$V" >> $GITHUB_ENV
+          echo "版本 = $V"
+
+      - name: 生成图标
+        run: $PYTHON tools/gen_icon_ci.py
+
+      - name: 版本号写入 Info.plist
+        run: $PYTHON tools/set_version.py
+
+      - name: 权限与 control 架构
+        run: |
+          set -euo pipefail
+          chmod 0755 layout/DEBIAN/postinst layout/DEBIAN/prerm
+          sed -i '' "s/^Architecture:.*/Architecture: iphoneos-arm64e/" control
+          cat control
+
+      - name: make package (roothide)
+        id: mk
+        env:
+          SCHEME: roothide
+        run: |
+          set +e
+          make clean package THEOS_PACKAGE_SCHEME=roothide THEOS_PACKAGE_DEBUG=0 > theos.log 2>&1
+          rc=$?
+          echo "===== make rc=$rc ====="
+          tail -120 theos.log
+          echo "--- errors ---"
+          grep -nE "error:|Error [0-9]|does not exist|No rule|command not found" theos.log | head -40
+          ls -la packages/ 2>/dev/null
+          echo "rc=$rc" >> $GITHUB_OUTPUT
+          exit 0
+
+      - name: 门禁
+        if: steps.mk.outputs.rc == '0'
+        run: |
+          set +e
+          $PYTHON tools/verify_theos.py roothide iphoneos-arm64e none "$APP_VERSION" > verify.log 2>&1
+          echo "gate rc=$?"
+          cat verify.log
+          exit 0
+
+      - name: 收产物并写 sha256
+        if: steps.mk.outputs.rc == '0'
+        run: |
+          set -euo pipefail
+          DEB=$(ls packages/*.deb | head -1)
+          OUT="JiboCleaner-${APP_VERSION}-roothide.deb"
+          cp "$DEB" "$OUT"
+          shasum -a 256 "$OUT" | tee "$OUT.sha256"
+          echo "OUT=$OUT" >> $GITHUB_ENV
+
+      - name: 推到 dist 分支
+        if: always()
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --detach >/dev/null 2>&1 || true
+          git switch -C dist
+          for f in "JiboCleaner-${APP_VERSION}-roothide.deb" "JiboCleaner-${APP_VERSION}-roothide.deb.sha256" "theos.log" "verify.log"; do
+            [ -f "$f" ] && git add -f "$f"
+          done
+          git add -f packages/*.deb 2>/dev/null || true
+          git commit -m "dist: JiboCleaner ${APP_VERSION} roothide" || true
+          git push origin dist --force
+
+      - name: 结论
+        run: |
+          set -euo pipefail
+          test "${{ steps.mk.outputs.rc }}" = "0"

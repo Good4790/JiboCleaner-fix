@@ -1601,8 +1601,11 @@ struct WhitelistView: View {
     @ObservedObject var vm: ScanViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var input: String = ""
-    /// 正在改标注的那条（nil 表示不弹）
-    @State private var editing: WhitelistEntry?
+    /// 正在行内改标注的那条路径（nil 表示没有在编辑）
+    @State private var editingPath: String?
+    /// 行内输入框里的文字
+    @State private var editText: String = ""
+    @FocusState private var noteFocus: String?
 
     var body: some View {
         NavigationView {
@@ -1725,13 +1728,36 @@ struct WhitelistView: View {
                                     // 右滑露出「改标注」，按钮出现在这一行左边
                                     SwipeRevealRow(title: "改标注",
                                                    symbol: "pencil",
-                                                   action: { editing = e }) {
+                                                   action: { beginNote(e) }) {
                                         HStack(spacing: 10) {
                                             Image(systemName: "shield.fill")
                                                 .font(.system(size: 12))
                                                 .foregroundStyle(Theme.accent)
                                             VStack(alignment: .leading, spacing: 3) {
-                                                if !note.isEmpty {
+                                                if editingPath == e.path {
+                                                    // 就在这一行上出光标，不再弹二级页面
+                                                    HStack(spacing: 6) {
+                                                        TextField("写个标注，如「相册」", text: $editText)
+                                                            .focused($noteFocus, equals: e.path)
+                                                            .font(.system(size: 11, weight: .semibold))
+                                                            .foregroundStyle(Theme.accent)
+                                                            .textInputAutocapitalization(.never)
+                                                            .disableAutocorrection(true)
+                                                            .submitLabel(.done)
+                                                            .onSubmit { commitNote() }
+                                                            .onAppear {
+                                                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                                                                    noteFocus = e.path
+                                                                }
+                                                            }
+                                                        Button { commitNote() } label: {
+                                                            Image(systemName: "checkmark.circle.fill")
+                                                                .font(.system(size: 13))
+                                                                .foregroundStyle(Theme.accent)
+                                                        }
+                                                        .buttonStyle(.plain)
+                                                    }
+                                                } else if !note.isEmpty {
                                                     // 标注顶在这条路径的左上角，左边缘和路径开头的斜杠同一条竖线
                                                     Text(note)
                                                         .font(.system(size: 10, weight: .semibold))
@@ -1772,11 +1798,27 @@ struct WhitelistView: View {
         }
         .navigationViewStyle(.stack)
         .onAppear { vm.reloadWhitelist() }
-        .sheet(item: $editing) { e in
-            LabelEditorSheet(entry: e) { text in
-                vm.setWhitelistLabel(path: e.path, label: text)
-            }
+        // 焦点离开（点别处、键盘收起）就算保存
+        .onChange(of: noteFocus) { newValue in
+            if newValue == nil, editingPath != nil { commitNote() }
         }
+    }
+
+    /// 开始行内编辑这条路径的标注
+    private func beginNote(_ e: WhitelistEntry) {
+        if let prev = editingPath, prev != e.path { commitNote() }
+        editText = e.label.isEmpty ? ProtectedNames.name(for: e.path) : e.label
+        editingPath = e.path
+    }
+
+    /// 收尾：把输入框里的字写进名单，行恢复成文字显示
+    private func commitNote() {
+        guard let p = editingPath else { return }
+        let text = editText
+        editingPath = nil
+        noteFocus = nil
+        editText = ""
+        vm.setWhitelistLabel(path: p, label: text)
     }
 
     /// 一键加入的常用保护目录（隐根机器会自动落回真实越狱根）
@@ -1855,71 +1897,6 @@ struct SwipeRevealRow<Content: View>: View {
                 )
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-// MARK: - 标注编辑面板
-struct LabelEditorSheet: View {
-    let entry: WhitelistEntry
-    let onSave: (String) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var text: String = ""
-
-    var body: some View {
-        ZStack {
-            Theme.background.ignoresSafeArea()
-            VStack(alignment: .leading, spacing: 14) {
-                Text("给这条路径加个标注")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                Text(entry.path)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(Theme.sub)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                TextField("例如：相册、微信聊天记录", text: $text)
-                    .font(.system(size: 13))
-                    .textInputAutocapitalization(.never)
-                    .disableAutocorrection(true)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Theme.card))
-                    .foregroundStyle(.white)
-                HStack(spacing: 10) {
-                    Button {
-                        text = ""
-                        onSave("")
-                        dismiss()
-                    } label: {
-                        Text("清除标注")
-                            .font(.system(size: 13))
-                            .foregroundStyle(Theme.sub)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                            .stroke(Theme.sub.opacity(0.4), lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    Button {
-                        onSave(text)
-                        dismiss()
-                    } label: {
-                        Text("保存")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.01, green: 0.06, blue: 0.08))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                            .fill(Theme.hGradient))
-                    }
-                    .buttonStyle(.plain)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(20)
-        }
-        .onAppear { text = entry.label }
     }
 }
 

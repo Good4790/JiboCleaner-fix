@@ -522,7 +522,7 @@ final class ScanEngine: @unchecked Sendable {
     /// 插件残留的第二、三类：dylib 还在但没人调用它；设置面板还挂在系统设置里但插件本体已经没了
     private func loadStrayPluginArtifacts() {
         let dlDirs = ScanEngine.existingTweakDirs()
-        var dlSet = Set(dlDirs)
+        let dlSet = Set(dlDirs)
         if tweakDirsChecked == 0 { tweakDirsChecked = dlDirs.count }
 
         // 先把所有 .dylib / .plist 的基名收齐
@@ -663,15 +663,16 @@ final class ScanEngine: @unchecked Sendable {
                 guard (attrs[.type] as? FileAttributeType) == .typeRegular else { continue }
                 let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
                 guard size >= config.minSize else { continue }
-                let inUse = UsageIndex.shared.aptFileInUse(n)
+                // dpkg / apt 缓存整类锁死：这里只看 inUse，用来说明它是否还有对应源
+                let referenced = UsageIndex.shared.aptFileInUse(n)
                 record(ScanItem(path: ScanEngine.virtualJB(full),
                                 size: size,
                                 kind: .apt,
                                 mtime: (attrs[.modificationDate] as? Date) ?? Date(),
                                 displayName: n,
-                                subtitle: inUse ? "对应软件源还在用 / 包已安装 · 已锁定"
-                                                : "apt 缓存文件 · 目录骨架会保留",
-                                inUse: inUse))
+                                subtitle: referenced ? "对应软件源还在用 · 已锁定"
+                                                     : "缓存索引 · 已锁定（只查看）",
+                                inUse: true))
             }
         }
     }
@@ -1378,16 +1379,29 @@ final class ScanEngine: @unchecked Sendable {
         return false
     }
 
-    /// apt 缓存文件的放行规则（目录骨架、partial、lock 永不放行）
-    static func aptFileAllowed(_ p: String) -> Bool {
-        guard p.contains("/var/cache/apt/archives/") || p.contains("/var/lib/apt/lists/") else { return false }
-        if p.contains("/partial") { return false }
-        let last = (p as NSString).lastPathComponent
-        if last == "partial" || last == "lock" || last.hasSuffix(".lock") { return false }
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue { return false }
-        return true
+    /// 日志类（.log / .tmp / 垃圾 / 空文件）的放行域。
+    /// 只按「目录」放行，命中核心保护（basebin、注入框架、系统二进制）依旧不许删。
+    static func isLogLikeDeletable(_ p: String) -> Bool {
+        let low = p.lowercased()
+        // 系统日志与崩溃报告
+        if low.hasPrefix("/private/var/log/") || low.hasPrefix("/var/log/") { return true }
+        // 系统临时目录
+        if low.hasPrefix("/private/var/tmp/") || low.hasPrefix("/tmp/") { return true }
+        // 从日志/临时目录里挑出来的，都是这一类文件本身
+        if Self.logDirs.contains(where: { low == $0 || low.hasPrefix($0 + "/") }) { return true }
+        // 越狱根内：只放行 var/log、var/tmp 这两棵，其它（basebin / usr / Library）不动
+        if let r = jbRoot {
+            let rl = r.lowercased()
+            if low.hasPrefix(rl + "/var/log/") || low.hasPrefix(rl + "/var/tmp/") { return true }
+        }
+        return false
     }
+
+    /// 日志与临时文件出现最多的目录（整目录下都算可删）
+    private static let logDirs: [String] = [
+        "/private/var/mobile/library/logs",
+        "/private/var/root/library/logs"
+    ]
 
     // MARK: - 微信永久锁定
     /// 微信本体与其容器一律不参与清理，也不在结果里出现。
@@ -1469,6 +1483,16 @@ final class ScanEngine: @unchecked Sendable {
         // 微信 / 豆包锁死：不管什么类型，路径命中就一律不可删
         if isHardLocked(path: path, owner: "") { return false }
 
+        // 保护名单里的路径（含胶囊自动加入的常用目录）一律锁死，连智能勾选都不进
+        if WhitelistStore.shared.contains(path) { return false }
+
+        // 日志 / 临时 / 垃圾 / 空文件：先给一条专用放行通道，免得被下面的系统区、越狱根门禁误杀。
+        // 覆盖系统日志（/private/var/log）、越狱里的 var/log 与 var/tmp（deb 安装与插件日志）、
+        // App 容器与 AppGroup 内的 .log / .tmp / 空文件。
+        if kind == .log || kind == .temp || kind == .junk || kind == .empty {
+            if isLogLikeDeletable(p) { return true }
+        }
+
         // 系统区 / 越狱根 / 注入框架：默认一律不可删，只有两个明确功能放行
         if isCoreProtected(p) {
             // 注入框架本体（ellekit / substrate / libhooker / 引导器）任何情况下都不放行，
@@ -1479,10 +1503,20 @@ final class ScanEngine: @unchecked Sendable {
                 // 插件残留是插件的卖点功能，且进回收站可撤销；但只认那三种后缀
                 return p.hasSuffix(".plist") || p.hasSuffix(".dylib") || p.contains(".bundle")
             case .apt:
-                return aptFileAllowed(p)
+                return false
             default:
                 return false
             }
+        }
+
+        // 日志与空文件：全盘放行（系统区、注入框架、保护名单已在上面挡掉）。
+        // 0 字节文件删掉不丢任何内容，日志留着也没人看，这两类不该再被目录门禁锁住。
+        if kind == .log || kind == .empty { return true }
+
+        // 临时文件：凡在任意 tmp / Temporary 目录下的都放行，其余仍按可写区判定
+        if kind == .temp {
+            if p.contains("/tmp/") || p.hasSuffix("/tmp") || p.contains("/temporary/") { return true }
+            if isUserWritable(p) { return true }
         }
 
         // 日志 / 临时 / 垃圾 / 空文件：只要在用户可写区内就允许删。
@@ -1514,7 +1548,8 @@ final class ScanEngine: @unchecked Sendable {
             let ext = (p as NSString).pathExtension
             return ["jpg", "jpeg", "png", "heic", "heif"].contains(ext)
         case .apt:
-            return aptFileAllowed(p)
+            // 用户要求：dpkg / apt 缓存整类锁死，只列不选
+            return false
         default:
             break
         }

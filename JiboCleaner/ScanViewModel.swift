@@ -331,8 +331,11 @@ final class ScanViewModel: ObservableObject {
         }
         let picked = r.items.filter { it in
             guard it.kind.defaultSelected else { return false }
+            // 保护名单里的路径永远不进智能勾选（扫描侧已过滤，这里是第二道门）
+            if WhitelistStore.shared.contains(it.path) { return false }
             // 0 字节的临时文件同样是废物，一起勾上
-            if it.size <= 0 && it.kind != .empty && it.kind != .temp { return false }
+            if it.size <= 0 && it.kind != .empty && it.kind != .temp
+                && it.kind != .log && it.kind != .junk { return false }
             return ScanEngine.isDeletable(it)
         }
         selectedPaths = Set(picked.map { $0.path })

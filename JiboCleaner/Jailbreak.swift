@@ -124,7 +124,7 @@ struct JBEnv {
     // MARK: RootHide 根目录定位
     /// 目录名形如 .jbroot-CFB53A009C72E54B，每次越狱随机；挑一个最像完整 bootstrap 的。
     static func findRootHideRoot(_ fm: FileManager = .default) -> String? {
-        var bases = ["/var/containers/Bundle/Application",
+        let bases = ["/var/containers/Bundle/Application",
                      "/private/var/containers/Bundle/Application"]
         var best: String?
         var bestScore = -1
@@ -461,7 +461,6 @@ final class UsageIndex {
     /// 清理过文件 / 装过包之后要让索引重来
     func invalidate() {
         lock.lock(); defer { lock.unlock() }
-        loaded = false
         loaded = true
         rebuild()
     }

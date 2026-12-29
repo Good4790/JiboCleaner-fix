@@ -71,10 +71,11 @@ enum ItemKind: String, CaseIterable, Identifiable, Hashable {
     /// 重复文件（要人挑哪一份留）、大文件（是资料）、相册相似图（是照片）。
     var defaultSelected: Bool {
         switch self {
-        case .zombie, .pluginResidue, .appResidue, .apt,
+        case .zombie, .pluginResidue, .appResidue,
              .appCache, .sysCache, .log, .temp, .junk, .empty:
             return true
-        case .ipa, .deb, .orphan, .dup, .bigFile, .similarPhoto:
+        // apt / dpkg 缓存整类锁死：删了要重新联网拉索引，收益小、出错代价大
+        case .apt, .ipa, .deb, .orphan, .dup, .bigFile, .similarPhoto:
             return false
         }
     }
@@ -86,7 +87,7 @@ enum ItemKind: String, CaseIterable, Identifiable, Hashable {
         case .orphan: return "App 已卸载，数据容器还留着。内含 Documents 与偏好，删后该 App 的存档、登录态全部消失；删前请先看容器里的文件名确认不是还在用的 App。"
         case .zombie: return "只用于判断插件是否已卸载的过滤器 plist。dylib、面板、已装包归属任一还在就标已锁定。"
         case .pluginResidue: return "孤立 dylib（没有滤波器不会被加载）、残留设置面板、失效设置入口。插件本体还在的一律锁定。"
-        case .apt: return "apt 下载的 deb 缓存与软件源索引。只删文件，lists / archives 目录与 partial 一律保留，Sileo 不会因此打不开。"
+        case .apt: return "apt 下载的 deb 缓存与软件源索引。整类已锁定：只查看，不勾选、不清理。"
         case .appCache: return "App 的 Library/Caches，删了 App 会自己重建。"
         case .sysCache: return "系统与用户缓存目录，重启后重建。"
         case .log: return "日志、崩溃报告 .ips/.crash，删了无法回溯。默认勾选，想留就手动取消。"
@@ -327,11 +328,15 @@ struct ScanConfig {
             "/private/var/mobile/Library/Logs",
             "/private/var/mobile/Library/Caches",
             "/private/var/mobile/Library/Saved Application State",
-            "/private/var/tmp"
+            "/private/var/tmp",
+            // 系统日志与崩溃报告：这几处以前在极速档里根本不扫，用户看不到「可删的 .log」
+            "/private/var/log"
         ]
         if let jb = ScanEngine.jbRoot {
             roots.append(contentsOf: [
                 jb + "/var/mobile/Documents",
+                jb + "/var/log",
+                jb + "/var/tmp",
                 jb + "/var/mobile/Downloads",
                 jb + "/var/lib/apt/lists",
                 jb + "/var/cache/apt/archives",
@@ -1329,14 +1334,28 @@ struct ReleaseNote: Identifiable {
 enum Changelog {
     /// 顺序必须从新到旧，弹窗按这个顺序取到上次读过的版本为止
     static let all: [ReleaseNote] = [
-        ReleaseNote(version: "1.7.0", title: "长列表换成原生表格，能删的在上、锁住的沉底", items: [
-            "二级列表改用 UIKit 的 UITableView 承载：滚动交给系统滚动视图，行高固定、行复用，几百上千行也不再滑不动",
-            "长按改成挂在表格上的 UILongPressGestureRecognizer（不取消触摸），长按跳 Filza 与上下滑动彻底分开，互不抢手势",
-            "点整行即勾选/取消，右侧复制按钮不变，列表底部留出安全间距",
-            "排序口径改了：还能删的（无关联残留）排最前面，判定为还在用而加锁的一律排在列表底部",
-            "日志/崩溃与临时文件放开：只要在用户可写区内（含 AppGroup、容器、/var/tmp）就能删，智能勾选默认带走",
-            "按 Dopamine / RootHide 3.0.13 的引导链补齐硬保护：/basebin、.jbroot-*、/var/jb、systemhook / launchdhook / libjailbreak、jbctl / opainject、dpkg 与 apt 库、LaunchDaemons、launch_log.txt、preboot 等一律不许删",
-            "保护名单与关联判定同源：命中硬保护或在使用的一律加锁，不参与清理、也不进入智能勾选"
+        ReleaseNote(version: "1.7.0", title: "1.6.0 之后修复的全部问题 + 长列表换原生表格", items: [
+            "越狱根识别：原版只认 /var/jb 软链，RootHide 的随机 .jbroot-* 与 rootless 的 preboot 目录都认不出来，整棵 dpkg / 插件区被漏掉 —— 改成运行时探测真实根，换越狱后自动重新识别",
+            "运行环境页显示不对、底部按钮点了没反应 —— 重做环境页与按钮链路",
+            "保护名单保存后自动丢失（写入失败被静默吞掉，下次刷新又变空，甚至把旧数据覆盖成空）—— 双写 + 回读校验 + 失败原因回显",
+            "保护名单无法标注、胶囊加入的路径没有名字、右滑改到相邻行、改备注要开二级页 —— 标注沿路径名自动带入，行内输入框直接出光标，右滑只作用于本行",
+            "极速 / 全盘两档扫描的根写死成固定路径，隐根机器上一大半目录根本没扫 —— 按真实环境动态拼接扫描根",
+            "系统文件与越狱环境文件能被当垃圾删（apt 目录、活跃 App 容器、注入框架本体）—— 系统区 / 越狱根 / 框架核心库三层硬保护，删除前再给风险提示",
+            "长按路径跳 Filza 打不开或弹二级菜单 —— 直接跳转，失败的自动把路径复制走",
+            "极速 / 全盘切换明显卡顿 —— 配置缓存 + 扫描模式只读盒子，切换不再重新 stat 一遍目录",
+            "看不到「到底扫了哪些根、跳过了哪些」—— 新增扫描范围二级页，逐个列出存在与跳过的根",
+            "apt 环境「一键修复」把已有目录重建、报假失败 —— 改成幂等补齐，存在就不动",
+            "智能勾选口径不对（该勾的没勾、锁住的被勾）—— 按类型清单勾选，锁定项一律跳过；0 字节的空文件、临时文件、日志也纳入",
+            "微信没被锁死 —— 按 bundle id 与路径双判定，本体、容器、缓存都不扫不删",
+            "豆包锁错了包名（用的是公开包名，真机是 com.bot.doubao）—— 按真机实测包名 + 名称兜底锁死，排在微信之后",
+            "长列表滑不动：重复文件、日志、dpkg 缓存这些上千项的页面完全不能滚 —— 这一层改用 UIKit 的 UITableView 承载，行高固定、行复用，长按挂表格手势，滚动与长按彻底分开",
+            "残留插件配置 / 插件残留文件 / App 卸载残留误判：还在用的 dylib、面板、已装包的偏好文件被列成残留 —— 建立「在用判定」索引（dpkg status + 每个包的 info/*.list 归属 + 注入目录 dylib / 滤波器 / 面板关联 + apt 源主机），关联到在用的一律加锁",
+            "dpkg 缓存无法判断是否还有对应源或已装包 —— 源索引对照 apt 配置、deb 缓存对照已装包版本；最终按用户要求整类锁死，只查看不清理",
+            "日志与临时文件勾不上（不在 Documents/Downloads 白名单内的一律被锁）—— 放开系统日志目录、App 容器、AppGroup、/var/tmp 与越狱内 var/log、var/tmp，智能勾选默认带走",
+            "按 Dopamine / RootHide 3.0.13 的引导链补齐硬保护：/basebin、.jbroot-*、/var/jb 与其真实目标、systemhook / launchdhook / libjailbreak、jbctl / opainject、dpkg 与 apt 库、LaunchDaemons、launch_log.txt、preboot 之类一律不许删",
+            "清理后回收站索引损坏、恢复失败 —— 索引改手写解码，缺字段不再整条失效，并可重建",
+            "扫描中切后台会丢进度 —— 后台续扫状态机，回到前台接着扫",
+            "保护名单里的路径与 dpkg 缓存不再参与智能勾选：名单内的（含胶囊加入的常用目录）在扫描与勾选两层都被挡掉"
         ]),
         ReleaseNote(version: "1.6.9", title: "长列表换系统列表，还在用的一律加锁", items: [
             "DEB 插件包、重复文件、大文件、日志/崩溃、dpkg 缓存这些二级页面改用系统列表承载，滚动交给系统，项再多也能滑",

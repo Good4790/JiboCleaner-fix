@@ -1639,7 +1639,7 @@ struct WhitelistView: View {
                             Text("豆包已永久锁定")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(.white)
-                            Text("com.larus.nova 及其容器、缓存、AppGroup 一律不扫、不显示、不可删，同样不受这里增删影响。")
+                            Text("com.bot.doubao 及其容器、缓存、AppGroup 一律不扫、不显示、不可删，同样不受这里增删影响。")
                                 .font(.system(size: 10))
                                 .foregroundStyle(Theme.sub)
                                 .fixedSize(horizontal: false, vertical: true)

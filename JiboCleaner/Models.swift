@@ -1241,6 +1241,11 @@ struct ReleaseNote: Identifiable {
 enum Changelog {
     /// 顺序必须从新到旧，弹窗按这个顺序取到上次读过的版本为止
     static let all: [ReleaseNote] = [
+        ReleaseNote(version: "1.6.4", title: "豆包按真机包名锁上", items: [
+            "豆包包名改成真机实测的 com.bot.doubao（主），com.larus.nova 等旧写法留作兜底",
+            "再加一层兜底：bundle id 或路径里带 doubao 的一律按豆包锁定，企业签名 / 改包名也跑不掉",
+            "保护名单页的说明文字同步成 com.bot.doubao"
+        ]),
         ReleaseNote(version: "1.6.3", title: "重复文件能滑了、智能勾选真勾了", items: [
             "重复文件这类上千项的分类页现在能正常滑动：行列表不再套在另一层懒容器里，一层 LazyVStack 铺到底",
             "智能勾选按你要的清单勾：残留插件配置、插件残留文件、App 卸载残留、dpkg 缓存、App 缓存、系统缓存、日志/崩溃、临时文件、垃圾文件、空文件",

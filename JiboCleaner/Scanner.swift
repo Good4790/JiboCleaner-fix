@@ -1322,19 +1322,26 @@ final class ScanEngine: @unchecked Sendable {
     /// 豆包（Doubao）本体、容器、缓存、AppGroup 一律不扫、不显示、不可删。
     /// 用户明确要求写死，不走白名单文件，也不受面板增删影响。
     static let doubaoOwners: [String] = [
-        "com.larus.nova",           // 豆包 iOS 主包
-        "com.larus.nova.hd",        // iPad 版
-        "com.bytedance.doubao",     // 历史包名
+        "com.bot.doubao",           // 真机实测包名（主）
+        "com.bot.doubao.hd",
+        "com.larus.nova",           // 公开资料里的包名，兜底
+        "com.larus.nova.hd",
+        "com.bytedance.doubao",
         "com.larus.doubao"
     ]
 
     static func isDoubao(path: String, owner: String) -> Bool {
         let o = owner.lowercased().trimmingCharacters(in: .whitespaces)
-        if !o.isEmpty, doubaoOwners.contains(where: { o == $0 || o.hasPrefix($0 + ".") }) { return true }
+        if !o.isEmpty {
+            if doubaoOwners.contains(where: { o == $0 || o.hasPrefix($0 + ".") }) { return true }
+            // 兜底：包名里带 doubao 的一律算豆包系（企业签名 / 改包名 / 以后换名都不会漏）
+            if o.contains("doubao") { return true }
+        }
         let p = path.lowercased()
         if doubaoOwners.contains(where: { p.contains("/" + $0) }) { return true }
-        if p.contains("com.larus.nova") { return true }
-        if p.hasSuffix("/doubao.app") || p.contains("/doubao.app/") { return true }
+        if p.contains("com.bot.doubao") || p.contains("com.larus.nova") { return true }
+        // 路径片段里带 doubao 的目录 / plist（Preferences、Caches 下常见这种写法）
+        if p.contains("/doubao.") || p.contains("/doubao/") || p.contains("doubao.app") { return true }
         if p.hasSuffix("/豆包.app") || p.contains("/豆包.app/") { return true }
         return false
     }

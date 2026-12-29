@@ -1720,6 +1720,8 @@ struct WhitelistView: View {
                         ScrollView {
                             VStack(spacing: 8) {
                                 ForEach(vm.whitelistEntries) { e in
+                                    // 老数据 / 万一没存上标注，用常用目录名字兜底，胶囊加的路径一定有名字
+                                    let note = e.label.isEmpty ? ProtectedNames.name(for: e.path) : e.label
                                     // 右滑露出「改标注」，按钮出现在这一行左边
                                     SwipeRevealRow(title: "改标注",
                                                    symbol: "pencil",
@@ -1729,16 +1731,16 @@ struct WhitelistView: View {
                                                 .font(.system(size: 12))
                                                 .foregroundStyle(Theme.accent)
                                             VStack(alignment: .leading, spacing: 3) {
-                                                if !e.label.isEmpty {
+                                                if !note.isEmpty {
                                                     // 标注顶在这条路径的左上角，左边缘和路径开头的斜杠同一条竖线
-                                                    Text(e.label)
+                                                    Text(note)
                                                         .font(.system(size: 10, weight: .semibold))
                                                         .foregroundStyle(Theme.accent)
                                                         .lineLimit(1)
                                                 }
                                                 Text(e.path)
                                                     .font(.system(size: 11, design: .monospaced))
-                                                    .foregroundStyle(.white.opacity(e.label.isEmpty ? 0.85 : 0.62))
+                                                    .foregroundStyle(.white.opacity(note.isEmpty ? 0.85 : 0.62))
                                                     .lineLimit(2)
                                                     .fixedSize(horizontal: false, vertical: true)
                                             }
@@ -1754,6 +1756,7 @@ struct WhitelistView: View {
                                         }
                                         .padding(11)
                                     }
+                                    .id(e.path)
                                 }
                             }
                             .padding(.horizontal, 16)
@@ -1794,18 +1797,18 @@ struct WhitelistView: View {
 
 // MARK: - 右滑露出左侧按钮的行容器
 //
-// SwiftUI 的 .swipeActions 只在 List 里生效，这里用的是自定义 ScrollView 卡片行，
-// 所以自己接一个横向拖动手势：右滑把内容整体向右移，按钮就露在这一行左边。
+// 关键点：按钮和内容放在同一个 HStack 里按真实布局排开，不用 ZStack 叠、不用 offset 平移。
+// 早先用「叠一层按钮 + 内容整行位移」的做法，按钮的可点击区域和行本身对不上，
+// 会出现点上一行却改到下一行、滑上一行却动下一行的问题。
+// 现在按钮占的是这一行自己的宽度，点、滑都只作用于这一行。
 struct SwipeRevealRow<Content: View>: View {
     let title: String
     let symbol: String
     let action: () -> Void
     let content: Content
 
-    @State private var offset: CGFloat = 0
-    @State private var startOffset: CGFloat = 0
-    @State private var dragging = false
-    private let revealWidth: CGFloat = 78
+    @State private var open = false
+    private let revealWidth: CGFloat = 72
 
     init(title: String, symbol: String, action: @escaping () -> Void,
          @ViewBuilder content: () -> Content) {
@@ -1816,46 +1819,42 @@ struct SwipeRevealRow<Content: View>: View {
     }
 
     var body: some View {
-        ZStack(alignment: .leading) {
-            Button {
-                withAnimation(.easeOut(duration: 0.18)) { offset = 0 }
-                action()
-            } label: {
-                VStack(spacing: 3) {
-                    Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
-                    Text(title).font(.system(size: 10, weight: .medium))
+        HStack(spacing: open ? 8 : 0) {
+            if open {
+                Button {
+                    action()
+                    withAnimation(.easeOut(duration: 0.16)) { open = false }
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: symbol).font(.system(size: 12, weight: .semibold))
+                        Text(title).font(.system(size: 10, weight: .medium))
+                    }
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: revealWidth, height: 44)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Theme.accent.opacity(0.16)))
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                .foregroundStyle(Theme.accent)
-                .frame(width: revealWidth)
-                .frame(maxHeight: .infinity)
-                .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(Theme.accent.opacity(0.15)))
+                .buttonStyle(.plain)
+                .transition(.move(edge: .leading).combined(with: .opacity))
             }
-            .buttonStyle(.plain)
-            .opacity(offset > 6 ? 1 : 0)
-            .allowsHitTesting(offset > 6)
 
             content
-                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
-                .offset(x: offset)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
                 .simultaneousGesture(
-                    DragGesture(minimumDistance: 12)
-                        .onChanged { v in
-                            // 只认横向滑动，纵向交给外层 ScrollView，避免整页滑不动
-                            guard abs(v.translation.width) > abs(v.translation.height) else { return }
-                            if !dragging { dragging = true; startOffset = offset }
-                            offset = min(revealWidth, max(0, startOffset + v.translation.width))
-                        }
+                    DragGesture(minimumDistance: 16)
                         .onEnded { v in
-                            guard dragging else { return }
-                            dragging = false
-                            let shouldOpen = v.predictedEndTranslation.width > revealWidth * 0.45
+                            // 只认明显的横向手势，纵向留给列表滚动
+                            guard abs(v.translation.width) > abs(v.translation.height),
+                                  abs(v.translation.width) > 40 else { return }
                             withAnimation(.easeOut(duration: 0.16)) {
-                                offset = shouldOpen ? revealWidth : 0
+                                open = v.translation.width > 0
                             }
                         }
                 )
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

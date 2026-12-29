@@ -1096,6 +1096,28 @@ final class CleanHistory {
 // 现在：主位置 + App 容器双写、双读合并，写完立刻回读校验，失败把原因带回界面。
 // 每条带一个可选标注（label）：从快捷选项加入的自动沿用选项名，手动输入的可以右滑自己改。
 
+/// 常用保护目录的名字：胶囊里叫什么，落到名单里的标注就默认是什么
+enum ProtectedNames {
+    static let table: [(name: String, path: String)] = [
+        ("相册 DCIM", "/var/mobile/Media/DCIM"),
+        ("文稿", "/var/mobile/Documents"),
+        ("iCloud 云盘", "/var/mobile/Library/Mobile Documents"),
+        ("下载", "/var/mobile/Downloads"),
+        ("临时目录", "/var/tmp")
+    ]
+
+    /// 已知目录返回它的名字，未知返回空串
+    static func name(for path: String) -> String {
+        let p = ScanEngine.canonical(path).lowercased()
+        for t in table {
+            let q = ScanEngine.canonical(t.path).lowercased()
+            if p == q || p == q.replacingOccurrences(of: "//", with: "/") { return t.name }
+        }
+        if let jb = ScanEngine.jbRoot, p == ScanEngine.canonical(jb).lowercased() { return "越狱根" }
+        return ""
+    }
+}
+
 /// 一条受保护路径 + 它的标注
 struct WhitelistEntry: Identifiable, Hashable, Codable {
     var path: String
@@ -1160,7 +1182,7 @@ final class WhitelistStore {
                 merged.append(e)
             }
         }
-        entries = merged.sorted { $0.path < $1.path }
+        entries = merged
     }
 
     func label(of path: String) -> String {
@@ -1257,7 +1279,8 @@ final class WhitelistStore {
         // 手输的 /var/jb/... 落回真实越狱根，否则隐根机器上永远匹配不上
         k = ScanEngine.realJB(k)
         guard k.hasPrefix("/"), k != "/" else { lastError = "不能保护整个根目录"; lastSaveOK = false; return false }
-        let clean = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        var clean = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty { clean = ProtectedNames.name(for: k) }
         if let i = entries.firstIndex(where: { $0.path.lowercased() == k.lowercased() }) {
             if !clean.isEmpty, entries[i].label != clean {
                 entries[i].label = clean
@@ -1268,7 +1291,6 @@ final class WhitelistStore {
             return true
         }
         entries.append(WhitelistEntry(path: k, label: clean))
-        entries.sort { $0.path < $1.path }
         return persist()
     }
 
@@ -1303,6 +1325,12 @@ struct ReleaseNote: Identifiable {
 enum Changelog {
     /// 顺序必须从新到旧，弹窗按这个顺序取到上次读过的版本为止
     static let all: [ReleaseNote] = [
+        ReleaseNote(version: "1.6.6", title: "右滑只作用于这一行，胶囊路径自带标注", items: [
+            "右滑按钮改成和路径在同一行里按真实宽度排开，不再叠一层、不再整体位移：点这一行就改这一行，滑这一行就动这一行",
+            "每条路径行加了固定标识，列表增删时状态不会串到相邻行",
+            "胶囊加的路径一定带标注：加入时按目录名写进名单，列表显示时再兜一层名字，老数据也补得上",
+            "名单改成按加入顺序排列，新加的路径直接出现在最下面，不用在中间找"
+        ]),
         ReleaseNote(version: "1.6.5", title: "保护名单能加标注了", items: [
             "手动加的路径：在那一行上向右滑，「改标注」按钮从这一行左边露出来，点开就能写标注",
             "标注显示在这条路径的左上角，左边缘和路径开头的斜杠对齐",

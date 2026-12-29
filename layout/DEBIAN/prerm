@@ -1,10 +1,29 @@
 #!/bin/sh
-# 卸载时同样两套前缀都试一遍，避免隐根环境下图标残留
-for APP in /var/jb/Applications/JiboCleaner.app /Applications/JiboCleaner.app; do
-    [ -d "$APP" ] || continue
-    if command -v uicache >/dev/null 2>&1; then
-        uicache -u "$APP" >/dev/null 2>&1 || true
-    fi
-    break
+set -e
+
+APP=""
+for P in /var/jb/Applications/JiboCleaner.app /Applications/JiboCleaner.app; do
+    if [ -d "$P" ]; then APP="$P"; break; fi
 done
+if [ -z "$APP" ]; then
+    for R in /var/containers/Bundle/Application/.jbroot-*; do
+        if [ -d "$R/Applications/JiboCleaner.app" ]; then
+            APP="$R/Applications/JiboCleaner.app"
+            break
+        fi
+    done
+fi
+[ -n "$APP" ] || exit 0
+
+UI=""
+if command -v uicache >/dev/null 2>&1; then
+    UI="uicache"
+else
+    for R in /var/jb /var/containers/Bundle/Application/.jbroot-*; do
+        if [ -x "$R/usr/bin/uicache" ]; then UI="$R/usr/bin/uicache"; break; fi
+    done
+fi
+[ -n "$UI" ] || exit 0
+
+"$UI" -u "$APP" >/dev/null 2>&1 || true
 exit 0

@@ -1,12 +1,31 @@
 #!/bin/sh
+# 只为刷新图标缓存：绝不在安装过程中 killall SpringBoard，也不长时间 sleep。
 set -e
-# rootless 装在 /var/jb/Applications，roothide 没有 /var/jb 前缀（直接 /Applications），
-# 写死路径会让隐根环境注册不到图标，这里按实际存在的位置处理。
-for APP in /var/jb/Applications/JiboCleaner.app /Applications/JiboCleaner.app; do
-    [ -d "$APP" ] || continue
-    if command -v uicache >/dev/null 2>&1; then
-        uicache -p "$APP" >/dev/null 2>&1 || uicache -a >/dev/null 2>&1 || true
-    fi
-    break
+
+APP=""
+for P in /var/jb/Applications/JiboCleaner.app /Applications/JiboCleaner.app; do
+    if [ -d "$P" ]; then APP="$P"; break; fi
 done
+# RootHide：包实际落在 /var/containers/Bundle/Application/.jbroot-XXXX/Applications
+if [ -z "$APP" ]; then
+    for R in /var/containers/Bundle/Application/.jbroot-*; do
+        if [ -d "$R/Applications/JiboCleaner.app" ]; then
+            APP="$R/Applications/JiboCleaner.app"
+            break
+        fi
+    done
+fi
+[ -n "$APP" ] || exit 0
+
+UI=""
+if command -v uicache >/dev/null 2>&1; then
+    UI="uicache"
+else
+    for R in /var/jb /var/containers/Bundle/Application/.jbroot-*; do
+        if [ -x "$R/usr/bin/uicache" ]; then UI="$R/usr/bin/uicache"; break; fi
+    done
+fi
+[ -n "$UI" ] || exit 0
+
+"$UI" -p "$APP" >/dev/null 2>&1 || "$UI" -a >/dev/null 2>&1 || true
 exit 0

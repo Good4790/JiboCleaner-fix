@@ -264,11 +264,16 @@ struct ItemRow: View {
         .padding(.vertical, 11)
         .padding(.horizontal, 14)
         .contentShape(Rectangle())
-        // 长按直接丢给 Filza：不再弹二级菜单，按住 0.45 秒就跳
-        .onLongPressGesture(minimumDuration: 0.45) {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            filza()
-        }
+        // 长按直接丢给 Filza：不再弹二级菜单，按住 0.45 秒就跳。
+        // 必须用 simultaneousGesture：独占的长按手势会抢走列表的拖动手势，
+        // 行多了以后整页就彻底滑不动（先前的「滑不动」就是它）。
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45, maximumDistance: 14)
+                .onEnded { _ in
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    filza()
+                }
+        )
     }
 }
 

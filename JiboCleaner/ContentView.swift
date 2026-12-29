@@ -1720,6 +1720,7 @@ struct WhitelistView: View {
                             .foregroundStyle(Theme.sub)
                         Spacer()
                     } else {
+                        ScrollViewReader { proxy in
                         ScrollView {
                             VStack(spacing: 8) {
                                 ForEach(vm.whitelistEntries) { e in
@@ -1786,7 +1787,19 @@ struct WhitelistView: View {
                                 }
                             }
                             .padding(.horizontal, 16)
-                            .padding(.vertical, 2)
+                            .padding(.top, 2)
+                            // 行内编辑时给底部留出空间，编辑的那一行被顶到键盘上方，输入的字不会贴在键盘边
+                            .padding(.bottom, editingPath == nil ? 8 : 140)
+                        }
+                        // 一进入编辑就把这一行滚到可见区底部（键盘上方），不用手动找
+                        .onChange(of: editingPath) { p in
+                            guard let p = p else { return }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                withAnimation(.easeOut(duration: 0.25)) {
+                                    proxy.scrollTo(p, anchor: .bottom)
+                                }
+                            }
+                        }
                         }
                     }
                 }
